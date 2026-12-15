@@ -29,7 +29,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.minSize = NSSize(width: 460, height: 420)
         if autosavesFrame { window.setFrameAutosaveName("FreefallSettingsWindow") }
         let host = NSHostingView(rootView: SettingsView(
-            settings: settings, permissions: permissionMonitor, claude: self.claudeStatus))
+            settings: settings, permissions: permissionMonitor, claude: self.claudeStatus,
+            onDone: { [weak window] in window?.close() }))
         // Only enforce the minimum size; the user may resize the window freely.
         host.sizingOptions = [.minSize]
         window.contentView = host
@@ -42,10 +43,23 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             hasBeenShown = true
             if !autosavesFrame || !window.setFrameUsingName("FreefallSettingsWindow") { window.center() }
         }
+        keepOnScreen()
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         permissionMonitor.setActive(true)
         if !claudeStatus.isChecking { claudeStatus.recheck() }
+    }
+
+    /// A saved frame from another display, or one taller than this screen, can put the title bar
+    /// (and its close button) out of reach: shrink and move the window into the visible area.
+    private func keepOnScreen() {
+        guard let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+        var frame = window.frame
+        frame.size.width = min(frame.width, visible.width)
+        frame.size.height = min(frame.height, visible.height)
+        frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+        if frame != window.frame { window.setFrame(frame, display: false) }
     }
 
     /// Debug (`--panel-snapshot`): renders the window's content to a PNG.
@@ -80,6 +94,8 @@ private struct SettingsView: View {
     @ObservedObject var claude: UIClaudeStatusModel
     @ObservedObject private var keys = APIKeyStore.shared
     @StateObject private var providerState = UIProviderSetupState()
+    /// Closes the window (Done button, Esc).
+    var onDone: () -> Void = {}
 
     private static let efforts = ["low", "medium", "high"]
     private static let screenshotWidths = [1024, 1280, 1568]
@@ -90,6 +106,25 @@ private struct SettingsView: View {
     ]
 
     var body: some View {
+        VStack(spacing: 0) {
+            form
+            Divider()
+            HStack {
+                Text("Changes are saved as you make them.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Done", action: onDone)
+                    .keyboardShortcut(.cancelAction) // Esc also closes
+                    .controlSize(.large)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .frame(minWidth: 460, minHeight: 420)
+    }
+
+    private var form: some View {
         Form {
             providerSection
             if settings.apiPreset == nil { claudeSection }
@@ -106,7 +141,6 @@ private struct SettingsView: View {
         .formStyle(.grouped)
         .onAppear(perform: resetProviderState)
         .onChange(of: settings.providerID) { _, _ in resetProviderState() }
-        .frame(minWidth: 460, minHeight: 420)
     }
 
     /// Provider picker (Claude Code first, then every API preset) and the chosen provider's setup.
