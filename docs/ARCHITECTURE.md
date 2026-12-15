@@ -92,7 +92,7 @@ Built-in tools, MCP servers, plugins, slash commands and `CLAUDE.md` files are a
 - asks the model not to think, and falls back if the server rejects that;
 - turns provider errors (Anthropic, OpenAI, Ollama and MiniMax shapes) into short, actionable messages that never contain the key.
 
-**OpenCodeSession** (`OpenCodeSession.swift`, `OpenCodeEvents.swift`, `OpenCodeCLI.swift`) has the same contract but runs a local `opencode serve` process with an isolated configuration and a tool-less agent. A turn is one `prompt_async` call; `OpenCodeTurnReader` turns the server's event stream (message and part updates, text deltas, session status) into text, usage and the end of the turn. A "retry" status (rate limit) fails the turn at once.
+**OpenCodeSession** (`OpenCodeSession.swift`, `OpenCodeEvents.swift`, `OpenCodeCLI.swift`) has the same contract but runs a local `opencode serve` process with an isolated configuration and an agent whose only tool, `read`, must ask for permission; Freefall rejects every request, so no tool runs (OpenCode's free models refuse requests with no tools at all). A turn is one `prompt_async` call; `OpenCodeTurnReader` turns the server's event stream (message and part updates, text deltas, session status, tool permission requests) into text, usage, the end of the turn and permission requests, which `OpenCodeSession` rejects through `POST /permission/{id}/reply`. A "retry" status (rate limit) fails the turn at once.
 
 The provider list lives in `ModelPreset` in `HTTPModelConfig.swift`; see [PROVIDERS.md](PROVIDERS.md).
 

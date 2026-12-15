@@ -576,6 +576,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.setModel("openrouter/deepseek/deepseek-v4.1-flash")
         await pause(0.8)
         save("details") { panel.debugSnapshot(to: $0) }
+        // The state from a failed OpenCode task: the instruction, then an error that must be readable.
+        panel.setSetupHint(nil)
+        panel.agentTaskStarted("open Safari and search for the weather")
+        panel.agentError("OpenCode's free usage limit is reached for now. Try again later, pick another provider in Freefall Settings, or subscribe to OpenCode Go.")
+        panel.agentPhaseChanged(.error("limit"))
+        panel.agentActivity(nil)
+        panel.setModel("opencode/deepseek-v4.1-flash-free")
+        await pause(0.8)
+        save("error") { panel.debugSnapshot(to: $0) }
+        // A long conversation: grows to its limit, then scrolls with the newest message visible.
+        panel.agentTaskStarted("find the cheapest flight to Lisbon next Friday and show me the options")
+        for index in 1...8 {
+            panel.agentSaid("Step \(index): looked at the results page and compared the prices of the first few flights listed there.")
+        }
+        panel.agentPhaseChanged(.thinking)
+        await pause(0.8)
+        save("conversation") { panel.debugSnapshot(to: $0) }
         panel.hide()
 
         let suite = "app.freefall.snapshot"

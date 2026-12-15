@@ -91,7 +91,7 @@ Open Settings from the menu-bar icon. Under **AI provider**, pick one, paste its
 | Provider | How to get access | Default model | Notes |
 | --- | --- | --- | --- |
 | Claude Code | Install Claude Code, run `claude` in Terminal once and sign in | Claude Haiku 5.5 | Uses your Claude Pro or Max subscription through the local CLI. No API key in Freefall. |
-| OpenCode (free models) | Install [OpenCode](https://opencode.ai/download) | `deepseek-v4.1-flash-free` | No key. Freefall runs `opencode serve` on this Mac and uses OpenCode's free models, which have a daily usage limit. Models you've signed in to with `opencode auth login` (for example `github-copilot/<model>`) work too. Adds about 0.5 s per step compared with calling a provider directly. |
+| OpenCode (free models) | Install [OpenCode](https://opencode.ai/download) | `deepseek-v4.1-flash-free` | No key. Freefall runs `opencode serve` on this Mac and uses OpenCode's free models, which are rate-limited. Models you've signed in to with `opencode auth login` (for example `github-copilot/<model>`) work too. Steps take about 0.7 to 2 s once warm. |
 | MiniMax | [platform.minimax.io](https://platform.minimax.io) | `DeepSeek-Flash` | DeepSeek Flash on MiniMax is the fastest setup we have measured: about 0.8 to 1.3 s from instruction to first action. |
 | DeepSeek | [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) | `deepseek-flash` | Direct from DeepSeek. DeepSeek models are text only: they work from the element list, without screenshots. |
 | Kimi (Moonshot) | [platform.moonshot.ai/console/api-keys](https://platform.moonshot.ai/console/api-keys) | `kimi-k2.7-code-highspeed` | Mainland China keys: use "Other Anthropic-compatible API" with `https://api.moonshot.cn/anthropic`. |
@@ -111,7 +111,7 @@ Which one to pick:
 
 - **Fastest:** MiniMax with `DeepSeek-Flash`. DeepSeek directly and Groq are also quick, but their models there are text only, so they can't fall back to screenshots in apps with poor accessibility support.
 - **Already pay for Claude:** Claude Code. Nothing to set up beyond signing in to the CLI.
-- **Free, no key:** OpenCode. Install it and pick it in Settings. The free tier has a usage limit; when it runs out, Freefall says so instead of waiting.
+- **Free, no key:** OpenCode. Install it and pick it in Settings. The free models are rate-limited; when OpenCode reports a limit, Freefall says so instead of waiting.
 - **Private:** Ollama or LM Studio. Nothing leaves the Mac. Expect several seconds per step unless you have a fast Mac and a small model.
 - **Many models, one bill:** OpenRouter.
 
@@ -194,7 +194,7 @@ Freefall has no server. What it sends, and where, depends only on the provider y
 | Provider | Receives the data above |
 | --- | --- |
 | Claude Code | Anthropic, through the Claude Code CLI on your Mac. The CLI runs with session persistence off, so it writes no transcript. |
-| OpenCode | The `opencode` server on your Mac (bound to 127.0.0.1, password-protected), which forwards each request to the model's provider: OpenCode's own service for the free models. Freefall starts it with your OpenCode configuration, plugins and tools turned off. |
+| OpenCode | The `opencode` server on your Mac (bound to 127.0.0.1, password-protected), which forwards each request to the model's provider: OpenCode's own service for the free models. Freefall starts it without your OpenCode configuration and plugins, and rejects every tool the model asks OpenCode to use, so OpenCode itself never reads your files or runs commands. It also adds its own details to each request: its working-folder path (inside your user folder, so it includes your macOS user name), the platform and date, and the definition of its `read` tool. |
 | MiniMax, DeepSeek, Kimi, OpenRouter, Anthropic API, OpenAI, Gemini, Groq | That provider, over HTTPS, directly from your Mac. OpenRouter forwards requests to the model's vendor. Each provider's own data policy applies. |
 | Ollama, LM Studio | Nobody. The server runs on your Mac and the data stays there (unless you point the base URL at another machine). |
 | Custom endpoints | Whatever server you entered. If you change a custom provider's base URL later, the saved key goes to the new server. |

@@ -127,6 +127,11 @@ final class CommandPanelController: PanelPresenting {
         model.onToggleVoice = { [weak self] in self?.delegate?.panelToggledVoice() }
         model.onNewConversation = { [weak self] in self?.delegate?.panelRequestedNewConversation() }
         model.onSettings = { [weak self] in self?.delegate?.panelRequestedSettings() }
+        model.onRetry = { [weak self] in
+            guard let self, let instruction = self.model.retryInstruction else { return }
+            self.delegate?.panelSubmitted(instruction)
+            self.resignKeyFocus()
+        }
         model.onSelectModel = { [weak self] id in
             self?.model.modelID = id
             self?.delegate?.panelSelectedModel(id)
@@ -229,6 +234,10 @@ final class CommandPanelController: PanelPresenting {
     // MARK: - AgentUI
 
     func agentPhaseChanged(_ phase: AgentPhase) {
+        if case .error = phase, model.phase != phase {
+            // The agent reports the error message just before switching to `.error`: that message ended the task.
+            model.taskErrorID = model.messages.last.flatMap { $0.role == .error ? $0.id : nil }
+        }
         if model.phase != phase { model.phase = phase }
         if !phase.isBusy && model.activity != nil { model.activity = nil }
     }

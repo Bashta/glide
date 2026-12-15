@@ -8,7 +8,8 @@ let openCodeLog = Logger(subsystem: "app.freefall", category: "opencode")
 /// - with its own empty config folder and OpenCode's external skills, plugins and project config off, so
 ///   none of the user's OpenCode setup (MCP servers, skills, plugins) slows the first step down
 ///   (measured: 23 s → 4 s) or ends up in the prompt; sign-ins (OpenCode's data folder) are kept;
-/// - with a "freefall" agent: Freefall's system prompt and no tools, so the model only writes commands.
+/// - with a "freefall" agent: Freefall's system prompt, and every tool denied except `read`, which must ask
+///   (`agentPermissions`); `OpenCodeSession` rejects every request, so the model only writes commands.
 public enum OpenCodeCLI {
     /// The agent Freefall defines in the server's config and names in every message.
     public static let agentName = "freefall"
@@ -69,12 +70,23 @@ public enum OpenCodeCLI {
     /// The agent's prompt: Freefall's system prompt plus the example exchange (OpenCode keeps the
     /// conversation itself, so the example can't be sent as earlier messages).
     public static func agentPrompt(systemPrompt: String, exampleUser: String, exampleReply: String) -> String {
-        guard !exampleUser.isEmpty, !exampleReply.isEmpty else { return systemPrompt }
-        return systemPrompt + "\n\n# Example\nThis message:\n\(exampleUser)\n\nis answered with exactly:\n\(exampleReply)"
+        let noTools = "\n\nYou have no tools here, and any working directory or environment details you are shown are "
+            + "not part of the task: never read files or call a tool. Write every command as a plain line of text."
+        guard !exampleUser.isEmpty, !exampleReply.isEmpty else { return systemPrompt + noTools }
+        return systemPrompt + noTools + "\n\n# Example\nThis message:\n\(exampleUser)\n\nis answered with exactly:\n\(exampleReply)"
     }
 
-    /// `OPENCODE_CONFIG_CONTENT`: the "freefall" agent (prompt, no tools, every permission denied), no
-    /// sharing, no updates.
+    /// The "freefall" agent's permissions: every tool denied except `read`, which must ask, and Freefall
+    /// rejects every request (`OpenCodeSession`), so no tool ever runs.
+    ///
+    /// Why not deny everything: OpenCode's free models answer a request that offers the model no tools with
+    /// "Free usage exceeded" (seen with OpenCode 1.18 and deepseek-v4.1-flash-free; turning every tool off
+    /// with `tools` or `permission` both did it). One tool that has to ask is accepted and costs about
+    /// 800 input tokens. Keys are serialized sorted, so "*" comes before "read" and the later, more specific
+    /// rule wins.
+    public static let agentPermissions: [String: String] = ["*": "deny", "read": "ask"]
+
+    /// `OPENCODE_CONFIG_CONTENT`: the "freefall" agent (prompt, `agentPermissions`), no sharing, no updates.
     public static func configContent(agentPrompt: String,
                                      environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
         var config: [String: Any] = [
@@ -86,12 +98,21 @@ public enum OpenCodeCLI {
                     "mode": "primary",
                     "description": "Freefall: controls the Mac with line commands",
                     "prompt": agentPrompt,
-                    "tools": ["*": false],
-                    "permission": ["*": "deny"],
+                    "permission": agentPermissions,
                 ] as [String: Any],
             ],
         ]
         #if DEBUG
+        // Debug builds only: other agent permissions, to compare which tool the free models accept and the
+        // model leaves alone. Only "ask" and "deny" are taken: an "allow" rule would run its tool without asking.
+        if let raw = environment["FREEFALL_OPENCODE_PERMISSIONS"], let data = raw.data(using: .utf8),
+           let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
+           case let permissions = parsed.filter({ $0.value == "ask" || $0.value == "deny" }), !permissions.isEmpty,
+           var agents = config["agent"] as? [String: Any], var agent = agents[agentName] as? [String: Any] {
+            agent["permission"] = permissions
+            agents[agentName] = agent
+            config["agent"] = agents
+        }
         // Debug builds only: extra top-level config (e.g. a provider key for tests), never the agent.
         if let extra = environment["FREEFALL_OPENCODE_EXTRA_CONFIG"], let data = extra.data(using: .utf8),
            let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {

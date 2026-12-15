@@ -61,7 +61,7 @@ private struct CommandPanelInputRow: View {
         HStack(spacing: 10) {
             CommandPanelStatusGlyph(phase: model.phase)
                 .frame(width: 30, height: 30)
-                .background(Circle().fill(Color.uiAccent.opacity(model.phase == .idle ? 0.14 : 0.2)))
+                .background(Circle().fill(glyphBackground))
             CommandPanelTextField(
                 text: $model.input,
                 placeholder: "Tell Freefall what to do…",
@@ -87,6 +87,14 @@ private struct CommandPanelInputRow: View {
         .padding(.leading, 14)
         .padding(.trailing, 12)
         .background(CommandPanelDragArea())
+    }
+
+    private var glyphBackground: Color {
+        switch model.phase {
+        case .error: return Color.red.opacity(0.18)
+        case .idle: return Color.uiAccent.opacity(0.14)
+        default: return Color.uiAccent.opacity(0.2)
+        }
     }
 }
 
@@ -246,7 +254,12 @@ private struct CommandPanelDetails: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if !model.messages.isEmpty {
-                CommandPanelConversation(messages: model.messages)
+                CommandPanelConversation(
+                    messages: model.messages,
+                    errorActions: CommandPanelErrorActions(
+                        retryInstruction: model.retryInstruction,
+                        onRetry: { model.onRetry() },
+                        onSettings: { model.onSettings() }))
             }
             if let question = model.confirmation {
                 CommandPanelConfirmCard(question: question, showsKeys: model.panelIsKey, onAnswer: { model.onConfirm($0) })
@@ -280,9 +293,17 @@ private struct CommandPanelDetails: View {
     }
 }
 
+/// Buttons on the newest error: run the task again, or open Settings to fix the provider.
+private struct CommandPanelErrorActions {
+    let retryInstruction: String?
+    let onRetry: () -> Void
+    let onSettings: () -> Void
+}
+
 /// The current task's messages; grows up to `maxHeight`, then scrolls with the newest visible.
 private struct CommandPanelConversation: View {
     let messages: [CommandPanelModel.Message]
+    let errorActions: CommandPanelErrorActions
     @State private var contentHeight: CGFloat = 0
     private static let maxHeight: CGFloat = 260
 
@@ -291,19 +312,18 @@ private struct CommandPanelConversation: View {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(messages) { message in
-                        CommandPanelMessageView(message: message).id(message.id)
+                        CommandPanelMessageView(message: message,
+                                                actions: message.id == messages.last?.id ? errorActions : nil)
+                            .id(message.id)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    GeometryReader { geo in
-                        Color.clear.preference(key: CommandPanelConversationHeightKey.self, value: geo.size.height)
-                    }
-                )
+                // Measured directly: a preference key from inside the scroll view never arrived in this panel,
+                // which left the conversation 1 pt tall (messages, errors included, cut off to a sliver).
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
             }
             .scrollIndicators(contentHeight > Self.maxHeight ? .automatic : .never)
             .frame(height: min(max(contentHeight, 1), Self.maxHeight))
-            .onPreferenceChange(CommandPanelConversationHeightKey.self) { contentHeight = $0 }
             .onAppear { scrollToBottom(proxy) }
             .onChange(of: messages.last?.id) { scrollToBottom(proxy) }
             .onChange(of: contentHeight) { scrollToBottom(proxy) }
@@ -316,13 +336,10 @@ private struct CommandPanelConversation: View {
     }
 }
 
-private struct CommandPanelConversationHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
 private struct CommandPanelMessageView: View {
     let message: CommandPanelModel.Message
+    /// Set on the newest message only; shown when it is an error.
+    let actions: CommandPanelErrorActions?
 
     var body: some View {
         switch message.role {
@@ -339,15 +356,30 @@ private struct CommandPanelMessageView: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         case .error:
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.red)
-                Text(CommandPanelCommandText.attributed(message.text, baseSize: 12.5))
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color(nsColor: .systemRed).opacity(0.95))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.red)
+                    Text(CommandPanelCommandText.attributed(message.text, baseSize: 12.5))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color(nsColor: .systemRed).opacity(0.95))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let actions {
+                    HStack(spacing: 8) {
+                        Spacer()
+                        Button("Settings…") { actions.onSettings() }
+                            .buttonStyle(CommandPanelCardButtonStyle(prominent: false))
+                        if let instruction = actions.retryInstruction {
+                            Button("Try Again") { actions.onRetry() }
+                                .buttonStyle(CommandPanelCardButtonStyle(prominent: true))
+                                .help("Run “\(instruction.truncatedForDisplay(60))” again")
+                        }
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                }
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 7)

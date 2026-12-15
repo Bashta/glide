@@ -97,6 +97,14 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertTrue(session.sentTexts[0].hasSuffix("<user>open Safarri</user>"))
     }
 
+    func testOpenCodeToolCallPlaceholderGetsAFormatReminder() async {
+        await startTask()
+        session.reply(OpenCodeSession.toolCallPlaceholder("read"))
+        await waitUntil("format reminder") { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].contains("could not run '#tool-call read"))
+        XCTAssertTrue(ui.said.isEmpty, "the placeholder is never shown to the user")
+    }
+
     func testEmptyInstructionIsIgnored() async {
         controller.submit("   ", source: .voice)
         await settle()

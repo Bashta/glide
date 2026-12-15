@@ -6,7 +6,7 @@ All notable changes to Freefall are listed here. The format follows [Keep a Chan
 
 ### Added
 
-- OpenCode provider: free models such as DeepSeek V4.1 Flash with no API key, through a local `opencode serve` process with an isolated, tool-less agent. Signed-in OpenCode providers (`github-copilot/<model>`) work too.
+- OpenCode provider: free models such as DeepSeek V4.1 Flash with no API key, through a local `opencode serve` process with an isolated agent: its one tool, `read`, must ask, and Freefall rejects every request (OpenCode's free models refuse requests that offer no tools). Signed-in OpenCode providers (`github-copilot/<model>`) work too.
 - Commands written as DeepSeek tool-call markup are read and run.
 - Instant commands: "open Safari", "go to github.com", "new tab", "scroll down" and similar requests run without a model call (Settings > Run simple requests instantly).
 - App notes: tips for common apps in what the model sees, plus your own in `AppNotes.json`.
@@ -20,6 +20,7 @@ All notable changes to Freefall are listed here. The format follows [Keep a Chan
 
 ### Fixed
 
+- The command bar cut its conversation, error messages included, down to a one-pixel sliver. Errors now show in full, with Try Again and Settings… buttons.
 - Invisible characters (zero-width spaces, direction marks) in on-screen labels could hide a Send or Delete button from the risk gate. They are now removed.
 
 ## 0.1.0 - 2026-12-15

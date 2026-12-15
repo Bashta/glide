@@ -109,16 +109,56 @@ final class OpenCodeTests: XCTestCase {
         XCTAssertEqual(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
     }
 
-    func testAgentConfigHasNoTools() throws {
+    func testAgentConfigOnlyOffersReadAndItMustAsk() throws {
         let json = OpenCodeCLI.configContent(agentPrompt: "PROMPT", environment: [:])
         let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         let agent = try XCTUnwrap((object["agent"] as? [String: Any])?["freefall"] as? [String: Any])
         XCTAssertEqual(agent["prompt"] as? String, "PROMPT")
-        XCTAssertEqual(agent["tools"] as? [String: Bool], ["*": false])
-        XCTAssertEqual(agent["permission"] as? [String: String], ["*": "deny"])
+        XCTAssertNil(agent["tools"], "tools are set through permissions only")
+        XCTAssertEqual(agent["permission"] as? [String: String], ["*": "deny", "read": "ask"])
+        // OpenCode applies the last matching rule: "*" must come first so `read` asks instead of being denied.
+        let star = try XCTUnwrap(json.range(of: #""*":"deny""#)), read = try XCTUnwrap(json.range(of: #""read":"ask""#))
+        XCTAssertLessThan(star.lowerBound, read.lowerBound)
+        XCTAssertFalse(agent.values.contains { "\($0)".contains("allow") }, "nothing may run without an answer")
         XCTAssertEqual(object["share"] as? String, "disabled")
         let prompt = OpenCodeCLI.agentPrompt(systemPrompt: "S", exampleUser: "U", exampleReply: "R")
         XCTAssertTrue(prompt.hasPrefix("S") && prompt.contains("U") && prompt.hasSuffix("R"))
+        XCTAssertTrue(prompt.contains("never read files or call a tool"))
+        XCTAssertTrue(OpenCodeCLI.agentPrompt(systemPrompt: "S", exampleUser: "", exampleReply: "").contains("never read files"))
+    }
+
+    func testDebugPermissionOverrideOnlyChangesPermissions() throws {
+        let json = OpenCodeCLI.configContent(agentPrompt: "P", environment: ["FREEFALL_OPENCODE_PERMISSIONS": #"{"*":"deny","glob":"ask"}"#])
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let agent = try XCTUnwrap((object["agent"] as? [String: Any])?["freefall"] as? [String: Any])
+        XCTAssertEqual(agent["permission"] as? [String: String], ["*": "deny", "glob": "ask"])
+        XCTAssertEqual(agent["prompt"] as? String, "P")
+    }
+
+    func testToolCallPlaceholderIsInvalidNotProse() {
+        let placeholder = OpenCodeSession.toolCallPlaceholder("read")
+        XCTAssertTrue(placeholder.hasSuffix("\n"))
+        guard case .invalid = ActionParser.parse(line: placeholder.trimmingCharacters(in: .newlines)) else {
+            return XCTFail("a prose result would end the task with this line shown to the user")
+        }
+    }
+
+    func testDebugPermissionOverrideNeverAllows() throws {
+        let json = OpenCodeCLI.configContent(agentPrompt: "P", environment: ["FREEFALL_OPENCODE_PERMISSIONS": #"{"*":"deny","bash":"allow","read":"ask"}"#])
+        XCTAssertFalse(json.contains("allow"))
+        XCTAssertTrue(json.contains(#""read":"ask""#))
+    }
+
+    func testPermissionRequestsAreReportedForThisSessionOnly() {
+        var reader = OpenCodeTurnReader(sessionID: sid)
+        let asked = line("permission.asked", ["id": "per_1", "sessionID": sid, "permission": "read",
+                                              "patterns": ["Users/x/workdir"], "always": ["*"], "metadata": [:]])
+        XCTAssertEqual(reader.read(line: asked), [.permissionAsked(requestID: "per_1", permission: "read")])
+        let v2 = line("permission.v2.asked", ["id": "per_2", "sessionID": sid, "action": "bash", "resources": ["ls"]])
+        XCTAssertEqual(reader.read(line: v2), [.permissionAsked(requestID: "per_2", permission: "bash")])
+        XCTAssertEqual(reader.read(line: line("permission.asked", ["id": "per_3", "sessionID": "ses_other", "permission": "read"])), [])
+        XCTAssertEqual(reader.read(line: line("permission.asked", ["sessionID": sid, "permission": "read"])), [], "no id, nothing to answer")
+        XCTAssertEqual(reader.read(line: line("permission.replied", ["sessionID": sid, "requestID": "per_1", "reply": "reject"])), [])
     }
 
     func testPresetNeedsNoKey() {

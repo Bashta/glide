@@ -6,7 +6,9 @@ import Foundation
 /// - every `send` produces exactly one `.result`, in order, even on failure;
 /// - a `send` while a turn is running is queued and runs after it;
 /// - `interrupt()` aborts the running turn, which then reports `.result(subtype: "interrupted")`;
-/// - `restart` / `shutdown` drop everything silently.
+/// - `restart` / `shutdown` drop everything silently;
+/// - every tool permission request (`permission.asked`) is rejected; the agent's only tool, `read`, never
+///   runs (see `OpenCodeCLI.agentPermissions` for why it is offered at all).
 ///
 /// OpenCode keeps the conversation (one OpenCode session per Freefall conversation). The configuration is
 /// an `HTTPModelConfig` of the `.opencode` preset: its `model` is an OpenCode model id, its system prompt
@@ -56,6 +58,8 @@ public final class OpenCodeSession: ClaudeSessioning {
         var output: Int?
         var cacheRead: Int?
         var finish: String?
+        /// Tools the model tried to call this turn (each one rejected).
+        var rejectedTools: [String] = []
 
         init(id: UInt64, config: HTTPModelConfig, sessionID: String) {
             self.id = id
@@ -254,14 +258,35 @@ public final class OpenCodeSession: ClaudeSessioning {
             } catch {}
             guard let self, self.generation == gen, !Task.isCancelled else { return }
             // The stream ended while the server should be up: the running turn can't finish.
-            if let turn = self.active { self.fail(turn, message: "Lost the connection to OpenCode.") }
+            if let turn = self.active {
+                // OpenCode's run may go on without us; stop it, so a tool request nobody sees can't keep the
+                // session busy for the next task.
+                self.abortOpenCodeSession(server: server, sessionID: turn.reader.sessionID)
+                self.fail(turn, message: "Lost the connection to OpenCode.")
+            }
             self.flushOutbox()
             if server.isRunning { self.startEventStream(server: server, generation: gen) }
         }
     }
 
     private func receive(line: String) {
-        guard let turn = active else { return }
+        guard let turn = active else {
+            // A tool request after its turn ended (failed, interrupted): reject it anyway, or OpenCode's session
+            // waits for an answer forever and later prompts queue behind it.
+            if let sessionID, line.contains("permission") {
+                var reader = OpenCodeTurnReader(sessionID: sessionID)
+                for case let .permissionAsked(requestID, _) in reader.read(line: line) {
+                    rejectPermission(requestID, sessionID: sessionID, withMessage: false)
+                }
+            }
+            return
+        }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["FREEFALL_OPENCODE_DEBUG"] != nil,
+           line.contains("permission.asked") || (line.contains("\"tool\"") && line.contains("\"input\"")) {
+            FileHandle.standardError.write(Data("[opencode] event: \(line.prefix(700))\n".utf8))
+        }
+        #endif
         if line.contains("\"session.status\""), line.contains("\"busy\""), line.contains(turn.reader.sessionID) {
             turn.sawBusy = true
         }
@@ -283,7 +308,17 @@ public final class OpenCodeSession: ClaudeSessioning {
             case .idle:
                 // An idle from the run before this one (an aborted turn) arrives before this turn's "busy".
                 if turn.sawBusy { complete(turn) }
+            case let .permissionAsked(requestID, permission):
+                turn.rejectedTools.append(permission)
+                // The first rejection carries a message, which lets the model answer with commands in the same
+                // turn; later ones don't, which ends OpenCode's loop instead of letting it call tools forever.
+                rejectPermission(requestID, sessionID: turn.reader.sessionID, withMessage: turn.rejectedTools.count == 1)
             case let .failed(message), let .retrying(message):
+                #if DEBUG
+                if ProcessInfo.processInfo.environment["FREEFALL_OPENCODE_DEBUG"] != nil {
+                    FileHandle.standardError.write(Data("[opencode] \(signal): \(message)\n".utf8))
+                }
+                #endif
                 abortOpenCodeSession()
                 fail(turn, message: Self.userMessage(message))
             }
@@ -341,11 +376,21 @@ public final class OpenCodeSession: ClaudeSessioning {
     }
 
     private func complete(_ turn: ActiveTurn) {
+        if turn.text.isEmpty, let tool = turn.rejectedTools.first {
+            // The model called a tool instead of writing commands. This line can't parse as a command, so the
+            // agent loop reports it and asks for commands, instead of the task ending on an "empty reply".
+            turn.text = Self.toolCallPlaceholder(tool)
+        }
         guard !turn.text.isEmpty else {
             fail(turn, message: "OpenCode returned an empty reply from \(turn.config.model). Try again, or pick another model in Freefall Settings.")
             return
         }
         active = nil
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["FREEFALL_OPENCODE_DEBUG"] != nil {
+            FileHandle.standardError.write(Data("[opencode] reply (tools tried: \(turn.rejectedTools)): \(turn.text.debugDescription)\n".utf8))
+        }
+        #endif
         let cutOffMidLine = turn.finish == "length" && !turn.text.hasSuffix("\n")
         if turn.messageStarted, !cutOffMidLine { outbox.append(.messageStop) }
         outbox.append(.assistant(text: turn.text, synthetic: false))
@@ -389,8 +434,56 @@ public final class OpenCodeSession: ClaudeSessioning {
         return "OpenCode: \(trimmed.isEmpty ? "the request failed." : trimmed)"
     }
 
+    /// The reply text for a turn in which the model only called a tool. It starts with "#", so the command
+    /// parser reports it as invalid and the agent loop asks the model for commands (a line starting with a
+    /// letter would pass as prose and end the task with it shown to the user).
+    nonisolated static func toolCallPlaceholder(_ tool: String) -> String {
+        "#tool-call \(tool): no tools exist here; write Freefall commands as plain lines\n"
+    }
+
+    /// Answers a tool's permission request with "reject" (the tool never runs). Falls back to the older
+    /// endpoint; a request either endpoint no longer knows (404) was already answered, e.g. by an earlier
+    /// reject, which also rejects the session's other pending requests, or by an abort. Only another failure
+    /// aborts the run, of the session that asked; an unanswered request never runs the tool either.
+    private func rejectPermission(_ requestID: String, sessionID: String, withMessage: Bool) {
+        guard let server else { return }
+        openCodeLog.info("Rejecting an OpenCode tool permission request")
+        var body: [String: Any] = ["reply": "reject"]
+        // With a message, OpenCode hands the rejection back to the model in the same turn, so it can still
+        // answer with commands (instead of the turn ending with no reply).
+        if withMessage { body["message"] = Self.toolRejection }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.post(server, path: "/permission/\(requestID)/reply", body: body)
+            } catch where Self.isNotFound(error) {
+                return
+            } catch {
+                do {
+                    _ = try await self.post(server, path: "/session/\(sessionID)/permissions/\(requestID)", body: ["response": "reject"])
+                } catch where Self.isNotFound(error) {
+                    return
+                } catch {
+                    openCodeLog.error("Couldn't reject a tool permission request; aborting the run")
+                    self.abortOpenCodeSession(server: server, sessionID: sessionID)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func isNotFound(_ error: Error) -> Bool {
+        if case let OpenCodeError.failed(message) = error { return message.hasPrefix("HTTP 404") }
+        return false
+    }
+
+    static let toolRejection = "No tools are available. Reply only with Freefall commands, one per line, as plain text."
+
     private func abortOpenCodeSession() {
         guard let server, let sessionID else { return }
+        abortOpenCodeSession(server: server, sessionID: sessionID)
+    }
+
+    private func abortOpenCodeSession(server: OpenCodeServerProcess, sessionID: String) {
         Task { [weak self] in _ = try? await self?.post(server, path: "/session/\(sessionID)/abort", body: [:]) }
     }
 

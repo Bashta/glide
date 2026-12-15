@@ -13,6 +13,9 @@ public enum OpenCodeTurnSignal: Sendable, Equatable {
     /// OpenCode is retrying a failed request (rate limit, free limit, server error…). Freefall gives up
     /// instead: OpenCode would retry for minutes while the user waits.
     case retrying(String)
+    /// The model called a tool and OpenCode asks whether it may run (`permission.asked`). Freefall always
+    /// rejects: until someone answers, the tool doesn't run.
+    case permissionAsked(requestID: String, permission: String)
 }
 
 /// Reads the server-sent events of `opencode serve` (`GET /event`, one JSON object per `data:` line) for
@@ -23,7 +26,8 @@ public enum OpenCodeTurnSignal: Sendable, Equatable {
 /// - `message.updated` (`info.role`, `info.id`, `info.error`, `info.tokens`, `info.finish`, `info.time.completed`);
 /// - `message.part.updated` (`part.id`, `part.type`: "text", "reasoning", "step-start", …; `part.messageID`; `part.text`);
 /// - `message.part.delta` (`partID`, `messageID`, `field`, `delta`);
-/// - `session.status` (`status.type`: "busy", "idle", "retry" with `status.message`), `session.idle`, `session.error`.
+/// - `session.status` (`status.type`: "busy", "idle", "retry" with `status.message`), `session.idle`, `session.error`;
+/// - `permission.asked` / `permission.v2.asked` (`id`, `permission` or `action`).
 ///
 /// Reply text is taken from text parts of assistant messages only: the user's own message and the
 /// model's reasoning (a "reasoning" part) arrive through the same events.
@@ -89,6 +93,10 @@ public struct OpenCodeTurnReader {
             }
         case "session.idle":
             return [.idle]
+        case "permission.asked", "permission.v2.asked":
+            guard let id = properties["id"] as? String, !id.isEmpty else { return [] }
+            let permission = properties["permission"] as? String ?? properties["action"] as? String ?? "a tool"
+            return [.permissionAsked(requestID: id, permission: permission)]
         case "session.error":
             let error = properties["error"] as? [String: Any] ?? [:]
             if error["name"] as? String == "MessageAbortedError" { return [] }

@@ -35,6 +35,7 @@ final class CommandPanelModel: ObservableObject {
     var onSettings: () -> Void = {}
     var onSelectModel: (String) -> Void = { _ in }
     var onConfirm: (Bool) -> Void = { _ in }
+    var onRetry: () -> Void = {}
     var onContentHeightChange: (CGFloat) -> Void = { _ in }
 
     /// The live text field, so the controller can focus it.
@@ -72,6 +73,18 @@ final class CommandPanelModel: ObservableObject {
         if let ms = metrics.firstTokenMs { return "first token \(seconds(ms))" }
         if let ms = metrics.turnMs { return "turn \(seconds(ms))" }
         return nil
+    }
+
+    /// The error message that ended the current task (set when the phase turns to `.error`). Other errors,
+    /// shown while idle (voice, shortcut), get no Try Again.
+    var taskErrorID: UUID?
+
+    /// The instruction to run again from the error card: the task's instruction, while the task has just
+    /// ended with an error that is still the newest message. Nil otherwise. (Steers sent during the task
+    /// are not included: Try Again repeats the original instruction.)
+    var retryInstruction: String? {
+        guard case .error = phase, let last = messages.last, last.role == .error, last.id == taskErrorID else { return nil }
+        return messages.last(where: { $0.role == .user })?.text
     }
 
     var hasDetails: Bool {
