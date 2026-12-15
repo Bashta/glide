@@ -37,7 +37,9 @@ final class UIProviderSetupState: ObservableObject {
         testing = true
         testResult = nil
         Task { @MainActor in
-            let outcome = await HTTPModelSession.testConnection(config)
+            let outcome = config.backend == .openCode
+                ? await OpenCodeSession.testConnection(config)
+                : await HTTPModelSession.testConnection(config)
             guard self.presetID == id else { return }
             self.testing = false
             self.testResult = outcome
@@ -53,7 +55,9 @@ final class UIProviderSetupState: ObservableObject {
         listError = nil
         Task { @MainActor in
             do {
-                let names = try await HTTPModelSession.listModels(config, modelsURL: modelsURL)
+                let names = config.backend == .openCode
+                    ? try await OpenCodeCLI.listModels()
+                    : try await HTTPModelSession.listModels(config, modelsURL: modelsURL)
                 guard self.presetID == id else { return }
                 self.fetchedModels = names
                 self.listError = names.isEmpty ? "\(config.providerName) listed no models. Type the model name instead." : nil
@@ -152,7 +156,19 @@ struct UIProviderSetup: View {
 
     private var keyRow: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if keys.keyIsFromEnvironment(for: preset.id) {
+            if preset.backend == .openCode {
+                // OpenCode needs no key here: its free models need none, other providers use OpenCode's own sign-in.
+                HStack(spacing: 12) {
+                    Text("No key needed. For other providers, sign in with opencode auth login in Terminal.")
+                        .foregroundStyle(.secondary)
+                    if let url = preset.keyHelpURL {
+                        Link("Get OpenCode", destination: url)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: 11.5))
+            } else if keys.keyIsFromEnvironment(for: preset.id) {
                 Text("Using the key from \(APIKeyStore.environmentVariable(for: preset.id)) in the environment.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
@@ -377,6 +393,9 @@ extension AppSettings {
     /// One sentence on where the screen goes with this provider, for Settings and onboarding.
     func privacyNote(for preset: ModelPreset) -> String {
         let url = baseURL(for: preset)
+        if preset.backend == .openCode {
+            return "With OpenCode, what Freefall sees on screen goes through OpenCode to the model's provider (for free models, OpenCode's partners); password fields never are."
+        }
         if preset.isLocal, Self.isLoopback(url) {
             return "Runs on this Mac: what Freefall sees on screen stays on your computer."
         }

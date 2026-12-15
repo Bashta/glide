@@ -12,6 +12,9 @@ public enum ModelBackend: String, Codable, Sendable, CaseIterable {
     /// Any OpenAI Chat Completions-compatible HTTP API: OpenAI, Google Gemini, Groq, LM Studio, vLLM, …
     /// (`HTTPModelSession`).
     case openAI
+    /// The local OpenCode CLI, run as a background server (`OpenCodeSession`): OpenCode's free models and
+    /// any provider signed in to OpenCode.
+    case openCode
 }
 
 /// How the API key is sent to an Anthropic Messages-compatible API. (OpenAI-compatible APIs always get
@@ -177,6 +180,7 @@ public struct HTTPModelConfig: Sendable, Equatable {
     /// "Google Gemini", "Groq", "Anthropic", "Ollama", "LM Studio" or the host name.
     public var providerName: String {
         if backend == .ollama { return "Ollama" }
+        if backend == .openCode { return "OpenCode" }
         let host = Self.normalizedHost(baseURL)
         func matches(_ domains: String...) -> Bool {
             domains.contains { host == $0 || host.hasSuffix("." + $0) }
@@ -280,7 +284,7 @@ public struct HTTPModelConfig: Sendable, Equatable {
         switch backend {
         case .anthropicAPI: return true
         case .openAI: return !isLocalNetworkHost
-        case .ollama, .claudeCode: return false
+        case .ollama, .claudeCode, .openCode: return false
         }
     }
 }
@@ -456,8 +460,20 @@ public struct ModelPreset: Sendable, Equatable, Identifiable {
         needsAPIKey: false, keyHelpURL: nil, allowsCustomBaseURL: true,
         setupNote: "Enter the base URL (Freefall adds /chat/completions), the model name and, if the server needs one, the key.")
 
+    /// OpenCode's free models through the OpenCode app (opencode.ai), which Freefall runs in the background.
+    /// The model is an OpenCode model id: "deepseek-v4.1-flash-free" (OpenCode's own provider) or
+    /// "<provider>/<model>" for any provider signed in to OpenCode ("github-copilot/gpt-5.4-mini").
+    public static let opencode = ModelPreset(
+        id: "opencode", title: "OpenCode (free models)", backend: .openCode,
+        baseURL: URL(string: "http://127.0.0.1")!,
+        defaultModel: "deepseek-v4.1-flash-free",
+        models: ["deepseek-v4.1-flash-free", "mimo-v2.6-flash-free", "nemotron-3.5-super-vl-free", "hy4-flash-free"],
+        needsAPIKey: false, keyHelpURL: URL(string: "https://opencode.ai/download"),
+        textOnlyModels: ["deepseek-v4.1-flash-free", "hy4-flash-free"],
+        setupNote: "Install OpenCode from opencode.ai; its free models need no account or key. Freefall runs it in the background. Any model OpenCode can use works too, like github-copilot/<model>.")
+
     public static let all: [ModelPreset] = [
-        .minimax, .deepseek, .kimi, .openrouter, .openai, .gemini, .groq, .anthropic, .ollama, .lmstudio, .custom, .customOpenAI,
+        .opencode, .minimax, .deepseek, .kimi, .openrouter, .openai, .gemini, .groq, .anthropic, .ollama, .lmstudio, .custom, .customOpenAI,
     ]
 
     public static func preset(id: String) -> ModelPreset? {

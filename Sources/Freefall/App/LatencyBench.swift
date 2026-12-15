@@ -39,7 +39,7 @@ enum LatencyBench {
                 result = .failure(problem)
             } else if let config = api.config {
                 print("# \(model): \(config.providerName) at \(config.baseURL.absoluteString), screenshots \(config.sendsImages ? "on" : "off")")
-                result = await measure { HTTPModelSession(configProvider: { config }) }
+                result = await measure { makeAPISession(config) }
             } else if var config = base {
                 config.model = model
                 let launch = config

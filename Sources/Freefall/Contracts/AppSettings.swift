@@ -86,7 +86,9 @@ struct ModelChoice: Identifiable, Hashable {
         if let known = claude.first(where: { $0.id == id }) ?? friendly.first(where: { $0.id == id }) { return known }
         if let preset = apiPreset(for: id) {
             let model = apiModel(for: id)
-            let cost = preset.isLocal ? "runs on this Mac" : "uses your API key"
+            let cost = preset.backend == .openCode
+                ? (model.hasSuffix("-free") ? "free through OpenCode" : "through OpenCode")
+                : preset.isLocal ? "runs on this Mac" : "uses your API key"
             return ModelChoice(id: id, name: shortName(model: model, preset: preset),
                                detail: "\(model.isEmpty ? "No model chosen" : model) on \(preset.title) — \(cost)")
         }

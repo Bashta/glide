@@ -19,6 +19,25 @@ public enum ActionParser {
 
     // MARK: Public API
 
+    /// DeepSeek models sometimes wrap commands in their own tool-call markup ("DSML") instead of writing
+    /// plain lines: `<｜DSML｜ invoke name="click #15</｜DSML｜ parameter>`. For such a line this returns
+    /// the command inside `invoke name="…"`, or "" for the markup around it (`<｜DSML｜ calls>`, parameters,
+    /// closing tags), which is skipped. nil for any other line. Recovered commands are parsed and
+    /// risk-checked like any other line.
+    static func toolCallMarkup(_ line: String) -> String? {
+        guard line.contains("DSML"), line.contains("<") else { return nil }
+        guard let start = line.range(of: "invoke name=\"") else { return "" }
+        var payload = String(line[start.upperBound...])
+        if let close = payload.range(of: "</") { payload = String(payload[..<close.lowerBound]) }
+        payload = payload.trimmingCharacters(in: .whitespaces)
+        while payload.hasSuffix(">") || payload.hasSuffix("/") { payload.removeLast() }
+        // The attribute's own closing quote: drop it when it leaves the quotes unbalanced.
+        if payload.hasSuffix("\""), payload.filter({ $0 == "\"" }).count % 2 == 1 { payload.removeLast() }
+        payload = payload.trimmingCharacters(in: .whitespaces)
+        // Never recurse into more markup.
+        return payload.contains("DSML") ? "" : payload
+    }
+
     /// Parses one line. Returns nil for blank lines, comments and code fences.
     public static func parse(line raw: String) -> ParseResult? {
         var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -34,6 +53,9 @@ public enum ActionParser {
             line = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
         }
         guard !line.isEmpty else { return nil }
+        if let markup = toolCallMarkup(line) {
+            return markup.isEmpty ? nil : parse(line: markup)
+        }
 
         let tokens = tokenize(line)
         guard let first = tokens.first else { return nil }

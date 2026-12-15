@@ -93,7 +93,9 @@ enum ModelListing {
                                                    apiKey: DebugOptions.apiKey(for: preset, baseURL: options.baseURL),
                                                    baseURLOverride: options.baseURL) else { return 2 }
         do {
-            let names = try await HTTPModelSession.listModels(config, modelsURL: options.baseURL == nil ? preset.modelsURL : nil)
+            let names = preset.backend == .openCode
+                ? try await OpenCodeCLI.listModels()
+                : try await HTTPModelSession.listModels(config, modelsURL: options.baseURL == nil ? preset.modelsURL : nil)
             print("\(names.count) models from \(config.providerName) (\(config.baseURL.absoluteString)):")
             names.forEach { print($0) }
             return 0
@@ -142,7 +144,7 @@ enum TaskRunner {
             return 2
         }
         if let config = api.config {
-            session = HTTPModelSession(configProvider: { config })
+            session = makeAPISession(config)
             print("model: \(config.model) on \(config.providerName) (\(config.baseURL.absoluteString)), screenshots \(config.sendsImages ? "on" : "off")")
         } else {
             _ = await ClaudeCLI.status(override: settings.claudePath) // finds the CLI off the main thread

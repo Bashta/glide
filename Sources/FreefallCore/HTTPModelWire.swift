@@ -235,7 +235,7 @@ struct HTTPModelRequestPlan: Sendable {
         case .anthropicAPI:
             guard sendsThinkingField else { return true }
             return HTTPModelWire.noThinkingSettings(model: config.model).thinking == nil
-        case .ollama, .claudeCode:
+        case .ollama, .claudeCode, .openCode:
             return false
         }
     }
@@ -303,7 +303,7 @@ enum HTTPModelWire {
         switch plan.config.backend {
         case .ollama: return try ollamaChatRequest(plan)
         case .openAI: return try openAIChatRequest(plan)
-        case .anthropicAPI, .claudeCode: return try anthropicMessagesRequest(plan)
+        case .anthropicAPI, .claudeCode, .openCode: return try anthropicMessagesRequest(plan)
         }
     }
 
@@ -508,7 +508,7 @@ enum HTTPModelWire {
             request.setValue("application/json", forHTTPHeaderField: "content-type")
             request.httpBody = try? encode(["model": config.model, "keep_alive": config.ollamaKeepAlive])
             return request
-        case .claudeCode:
+        case .claudeCode, .openCode:
             return nil
         }
     }
@@ -524,7 +524,7 @@ enum HTTPModelWire {
         case let (explicit?, _):
             url = explicit
             style = .bearer
-        case (nil, .anthropicAPI), (nil, .claudeCode):
+        case (nil, .anthropicAPI), (nil, .claudeCode), (nil, .openCode):
             url = anthropicModelsURL(config.baseURL)
             style = config.apiKeyHeader
         case (nil, .openAI):

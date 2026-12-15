@@ -109,7 +109,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         session = ModelSessionRouter(
             wantsAPI: { settings.apiPreset != nil },
             makeClaude: { [weak self] in ClaudeSession(configProvider: { [weak self] in self?.claudeLaunchConfig() }) },
-            makeHTTP: { [weak self] in HTTPModelSession(configProvider: { [weak self] in self?.httpSessionConfig() }) })
+            makeHTTP: { [weak self] in HTTPModelSession(configProvider: { [weak self] in self?.httpSessionConfig() }) },
+            wantsOpenCode: { settings.apiPreset?.backend == .openCode },
+            makeOpenCode: { [weak self] in OpenCodeSession(configProvider: { [weak self] in self?.httpSessionConfig() }) })
         agent = AgentController(session: session, perception: perception, executor: executor, ui: uiFanout,
                                 settings: { settings.agentSettings })
 
@@ -242,6 +244,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             setSetupHint(nil)
+            if preset.backend == .openCode {
+                let model = settings.model
+                if await OpenCodeCLI.resolve() == nil, settings.model == model {
+                    setSetupHint("OpenCode isn't installed. Get it from opencode.ai, or pick another provider in Freefall Settings.")
+                } else if settings.model == model {
+                    session.warmUp() // Start OpenCode now: its first launch takes a moment.
+                }
+                return
+            }
             if preset.isLocal { await checkLocalServer(preset) }
             return
         }
@@ -568,6 +579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ("settings-custom", "custom-openai/", false),
             ("settings-local", "lmstudio/", false),
             ("settings-claude", "haiku", false),
+            ("settings-opencode", "opencode/deepseek-v4.1-flash-free", false),
             ("onboarding", "kimi/kimi-k2.7-code-highspeed", true),
         ]
         for item in cases {

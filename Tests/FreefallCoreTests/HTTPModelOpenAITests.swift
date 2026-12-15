@@ -69,9 +69,11 @@ final class HTTPModelOpenAIConfigTests: XCTestCase {
             "custom": ("https://api.example.com/anthropic/v1/messages", true, true),
             "custom-openai": ("https://api.example.com/v1/chat/completions", false, true),
         ]
-        XCTAssertEqual(Set(ModelPreset.all.map(\.id)), Set(expected.keys))
+        // OpenCode has its own backend (OpenCodeSession, tested in OpenCodeTests), not an HTTP request.
+        let httpPresets = ModelPreset.all.filter { $0.backend != .openCode }
+        XCTAssertEqual(Set(httpPresets.map(\.id)), Set(expected.keys))
         XCTAssertEqual(Set(ModelPreset.all.map(\.id)).count, ModelPreset.all.count, "ids are unique")
-        for preset in ModelPreset.all {
+        for preset in httpPresets {
             let model = preset.defaultModel.isEmpty ? "test-model" : preset.defaultModel
             let config = preset.makeConfig(model: model, apiKey: key, systemPrompt: "S")
             XCTAssertNil(config.validationError(), preset.id)
@@ -270,7 +272,7 @@ final class HTTPModelOpenAIConfigTests: XCTestCase {
     func testPresetFlags() {
         XCTAssertEqual(ModelPreset.all.filter(\.allowsCustomBaseURL).map(\.id), ["ollama", "lmstudio", "custom", "custom-openai"])
         XCTAssertEqual(ModelPreset.all.filter(\.isLocal).map(\.id), ["ollama", "lmstudio"])
-        XCTAssertEqual(ModelPreset.all.filter { !$0.needsAPIKey }.map(\.id), ["ollama", "lmstudio", "custom-openai"])
+        XCTAssertEqual(ModelPreset.all.filter { !$0.needsAPIKey }.map(\.id), ["opencode", "ollama", "lmstudio", "custom-openai"])
         XCTAssertEqual(ModelPreset.openai.reasoningEffort, "low")
         XCTAssertEqual(ModelPreset.groq.reasoningEffort, "low")
         XCTAssertEqual(ModelPreset.gemini.reasoningEffort, "none")
