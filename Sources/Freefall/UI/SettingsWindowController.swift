@@ -9,8 +9,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let permissionMonitor: UIPermissionMonitor
     private let claudeStatus: UIClaudeStatusModel
     private var hasBeenShown = false
+    private let autosavesFrame: Bool
 
-    init(settings: AppSettings, claudeStatus: @escaping () async -> ClaudeStatus, permissions: PermissionsProviding) {
+    /// `autosavesFrame: false` (debug snapshots) leaves the user's saved window frame alone.
+    init(settings: AppSettings, claudeStatus: @escaping () async -> ClaudeStatus, permissions: PermissionsProviding,
+         autosavesFrame: Bool = true) {
+        self.autosavesFrame = autosavesFrame
         permissionMonitor = UIPermissionMonitor(permissions: permissions)
         self.claudeStatus = UIClaudeStatusModel(fetch: claudeStatus)
         window = UIEditableWindow(
@@ -23,9 +27,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.title = "Freefall Settings"
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 460, height: 420)
-        window.setFrameAutosaveName("FreefallSettingsWindow")
-        window.contentView = NSHostingView(rootView: SettingsView(
+        if autosavesFrame { window.setFrameAutosaveName("FreefallSettingsWindow") }
+        let host = NSHostingView(rootView: SettingsView(
             settings: settings, permissions: permissionMonitor, claude: self.claudeStatus))
+        // Only enforce the minimum size; the user may resize the window freely.
+        host.sizingOptions = [.minSize]
+        window.contentView = host
         window.delegate = self
     }
 
@@ -33,7 +40,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func show() {
         if !hasBeenShown {
             hasBeenShown = true
-            if !window.setFrameUsingName("FreefallSettingsWindow") { window.center() }
+            if !autosavesFrame || !window.setFrameUsingName("FreefallSettingsWindow") { window.center() }
         }
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
@@ -41,10 +48,22 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if !claudeStatus.isChecking { claudeStatus.recheck() }
     }
 
+    /// Debug (`--panel-snapshot`): renders the window's content to a PNG.
+    func debugSnapshot(to url: URL) -> String {
+        window.uiDebugSnapshot(to: url)
+    }
+
+    func close() { window.close() }
+
     // MARK: - NSWindowDelegate
 
     func windowWillClose(_ notification: Notification) {
         permissionMonitor.setActive(false)
+        // Don't leave Freefall active without a window: typing (the user's and the agent's) would
+        // go nowhere instead of to the app they were using.
+        if !NSApp.windows.contains(where: { $0 !== window && $0.isVisible && $0.styleMask.contains(.titled) }) {
+            UIActivation.yieldToPreviousApp()
+        }
     }
 
     /// Polls permissions only while the window can actually be seen.
@@ -59,6 +78,8 @@ private struct SettingsView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var permissions: UIPermissionMonitor
     @ObservedObject var claude: UIClaudeStatusModel
+    @ObservedObject private var keys = APIKeyStore.shared
+    @StateObject private var providerState = UIProviderSetupState()
 
     private static let efforts = ["low", "medium", "high"]
     private static let screenshotWidths = [1024, 1280, 1568]
@@ -70,7 +91,8 @@ private struct SettingsView: View {
 
     var body: some View {
         Form {
-            modelSection
+            providerSection
+            if settings.apiPreset == nil { claudeSection }
             behaviorSection
             voiceSection
             Section("Shortcut") {
@@ -79,24 +101,50 @@ private struct SettingsView: View {
                 }
             }
             customInstructionsSection
-            claudeSection
             permissionsSection
         }
         .formStyle(.grouped)
+        .onAppear(perform: resetProviderState)
+        .onChange(of: settings.providerID) { _, _ in resetProviderState() }
         .frame(minWidth: 460, minHeight: 420)
     }
 
-    private var modelSection: some View {
-        Section("Model") {
-            Picker("Model", selection: $settings.model) {
-                ForEach(modelChoices) { choice in
-                    Text("\(choice.name) — \(choice.detail)").tag(choice.id)
+    /// Provider picker (Claude Code first, then every API preset) and the chosen provider's setup.
+    private var providerSection: some View {
+        Section {
+            Picker("Provider", selection: Binding(get: { settings.providerID },
+                                                  set: { settings.selectProvider($0) })) {
+                Text("Claude Code (subscription)").tag(AppSettings.claudeProviderID)
+                Divider()
+                ForEach(ModelPreset.all) { Text($0.title).tag($0.id) }
+            }
+            if let preset = settings.apiPreset {
+                UIProviderSetup(preset: preset, settings: settings, keys: keys, state: providerState)
+            } else {
+                Picker("Model", selection: $settings.model) {
+                    ForEach(claudeChoices) { Text($0.menuTitle).tag($0.id) }
                 }
+                Picker("Effort", selection: $settings.effort) {
+                    ForEach(efforts, id: \.self) { Text($0.capitalized).tag($0) }
+                }
+                .pickerStyle(.segmented)
             }
-            Picker("Effort", selection: $settings.effort) {
-                ForEach(efforts, id: \.self) { Text($0.capitalized).tag($0) }
-            }
-            .pickerStyle(.segmented)
+        } header: {
+            Text("AI provider")
+        } footer: {
+            Text(settings.apiPreset.map { settings.privacyNote(for: $0) }
+                 ?? "Uses the Claude Code CLI with your Claude subscription. What Freefall sees on screen is sent to Anthropic; password fields never are.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func resetProviderState() {
+        if let preset = settings.apiPreset, providerState.presetID != preset.id {
+            providerState.reset(for: preset, settings: settings)
         }
     }
 
@@ -160,22 +208,26 @@ private struct SettingsView: View {
         } header: {
             Text("Custom instructions")
         } footer: {
-            Text("Added to every task.").font(.system(size: 11)).foregroundStyle(.secondary)
+            Text("Added to every task.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private var claudeSection: some View {
-        Section("Claude Code") {
+        Section("Claude Code CLI") {
             UIClaudeStatusRows(claude: claude)
             TextField("CLI path", text: $settings.claudePath, prompt: Text("Auto-detect"))
                 .font(.system(size: 12, design: .monospaced))
                 .onSubmit { claude.recheck() }
             VStack(alignment: .leading, spacing: 6) {
-                Text("Freefall uses your local Claude Code. Run claude auth login in Terminal to use your Claude subscription.")
+                Text("Freefall uses the Claude Code you already use in Terminal, with your subscription. If it isn't signed in, run claude in Terminal once and sign in.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                UICommandSnippet(command: "claude auth login")
+                UICommandSnippet(command: "claude")
             }
         }
     }
@@ -194,8 +246,8 @@ private struct SettingsView: View {
         }
     }
 
-    private var modelChoices: [ModelChoice] {
-        ModelChoice.all.contains { $0.id == settings.model } ? ModelChoice.all : ModelChoice.all + [ModelChoice.named(settings.model)]
+    private var claudeChoices: [ModelChoice] {
+        ModelChoice.claude.contains { $0.id == settings.model } ? ModelChoice.claude : ModelChoice.claude + [ModelChoice.named(settings.model)]
     }
 
     private var efforts: [String] {

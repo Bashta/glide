@@ -11,19 +11,43 @@ public enum ClaudeCLI {
     /// otherwise an auto-detected install. Returns nil when Claude Code can't be found.
     ///
     /// Auto-detection checks the usual install locations first (cheap `stat` calls) and only then
-    /// asks a login shell, which can take up to 3 s. The result is cached, so call this off the main
-    /// thread the first time if you can (``status(override:)`` does).
+    /// asks a login shell, which can take seconds. The shell is never asked on the main thread: there
+    /// this only finds a cached or well-known install, so await ``resolve(override:)`` first (and
+    /// after a nil) when a login shell may be needed. Results are cached for later calls.
     public static func locate(override: String) -> String? {
         let trimmed = override.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             let path = (trimmed as NSString).expandingTildeInPath
             if isExecutableFile(path) { return path }
         }
-        return autoDetect()
+        return autoDetect(allowLoginShell: !Thread.isMainThread)
     }
 
-    /// Searches the usual install locations, then a login shell's PATH.
-    static func autoDetect() -> String? {
+    /// ``locate(override:)`` off the main thread, including the login-shell lookup if needed. Later
+    /// calls (on any thread) find the result in the cache.
+    public static func resolve(override: String) async -> String? {
+        await runOffMain { locate(override: override) }
+    }
+
+    /// Searches the cache and the usual install locations, then (if allowed) a login shell's PATH.
+    static func autoDetect(allowLoginShell: Bool) -> String? {
+        if let found = cachedOrWellKnown() { return found }
+        guard allowLoginShell, !shellRecentlyMissed() else { return nil }
+        // One lookup at a time: a caller that waited here usually finds the answer already cached.
+        return shellLookupQueue.sync {
+            if let found = cachedOrWellKnown() { return found }
+            guard !shellRecentlyMissed() else { return nil }
+            if let found = loginShellLookup() {
+                detectionCache.withLock { $0.path = found; $0.lastShellMiss = nil }
+                return found
+            }
+            detectionCache.withLock { $0.lastShellMiss = Date() }
+            return nil
+        }
+    }
+
+    /// The cached path if it is still there, else the first well-known install location (`stat` only).
+    private static func cachedOrWellKnown() -> String? {
         if let cached = detectionCache.withLock({ $0.path }) {
             if isExecutableFile(cached) { return cached }
             detectionCache.withLock { $0.path = nil }
@@ -32,17 +56,14 @@ public enum ClaudeCLI {
             detectionCache.withLock { $0.path = found }
             return found
         }
-        // A login shell is slow; don't ask again for a while after it came up empty.
-        let recentlyMissed = detectionCache.withLock { cache in
+        return nil
+    }
+
+    /// A login shell is slow; don't ask again for a while after it came up empty.
+    private static func shellRecentlyMissed() -> Bool {
+        detectionCache.withLock { cache in
             cache.lastShellMiss.map { Date().timeIntervalSince($0) < shellMissCacheInterval } ?? false
         }
-        guard !recentlyMissed else { return nil }
-        if let found = loginShellLookup() {
-            detectionCache.withLock { $0.path = found; $0.lastShellMiss = nil }
-            return found
-        }
-        detectionCache.withLock { $0.lastShellMiss = Date() }
-        return nil
     }
 
     /// Well-known install locations, most common first.
@@ -104,12 +125,14 @@ public enum ClaudeCLI {
 
     private static let detectionCache = OSAllocatedUnfairLock(initialState: DetectionCache())
     private static let shellMissCacheInterval: TimeInterval = 60
+    private static let shellLookupQueue = DispatchQueue(label: "app.freefall.claude.locate", qos: .userInitiated)
 
     // MARK: Status
 
     /// Whether the CLI is installed and signed in. Runs `claude --version` and `claude auth status`
     /// concurrently off the main thread (5 s timeout each). Never throws; problems end up in `detail`.
     public static func status(override: String) async -> ClaudeStatus {
+        // Off the main thread, so the login-shell lookup may run (and fill the cache).
         let (located, cwd) = await runOffMain { (locate(override: override), defaultWorkingDirectory()) }
         guard let path = located else {
             return ClaudeStatus(detail: "Claude Code isn't installed. Install it, then run claude auth login in Terminal.")
@@ -263,7 +286,9 @@ public enum ClaudeCLI {
         }
     }
 
-    /// The launch configuration for `settings`, or nil when the CLI can't be found.
+    /// The launch configuration for `settings`, or nil when the CLI can't be found. On the main thread
+    /// it never runs the login-shell lookup (see ``locate(override:)``); await ``resolve(override:)``
+    /// first when that may be needed.
     public static func makeLaunchConfig(settings: AgentSettings) -> ClaudeLaunchConfig? {
         makeLaunchConfig(settings: settings, workingDirectory: defaultWorkingDirectory)
     }

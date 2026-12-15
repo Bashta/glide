@@ -41,8 +41,13 @@ public final class AgentController: ActionExecutorDelegate {
     /// A steer is waiting for the interrupted turn's `result` before it is sent.
     private var steerAwaitsInterruptedResult = false
     private var steerTimeoutTask: Task<Void, Never>?
-    private var phaseBeforePause: AgentPhase?
     private var phaseBeforeConfirm: AgentPhase?
+    /// An off-main lookup for the CLI (login shell) is running.
+    private var resolvingCLI = false
+    /// The task's first message waits for that lookup.
+    private var taskAwaitsCLI = false
+    /// The screen the live turn's commands refer to (for the risk gate; no screenshot kept).
+    private var screenForGate: ScreenObservation?
 
     // MARK: CLI turn bookkeeping
     //
@@ -63,6 +68,10 @@ public final class AgentController: ActionExecutorDelegate {
     // MARK: Conversation state
 
     private var conversationTurns = 0
+    /// Size of the conversation after the latest turn, from the CLI's usage report (0 if unknown).
+    private var contextTokens = 0
+    /// The last task stopped at the step limit, so the next one is probably "keep going".
+    private var lastTaskHitStepLimit = false
     private var lastActivity: Date?
     /// Launch-relevant settings changed while busy; restart before the next task.
     private var needsRestart = false
@@ -70,9 +79,22 @@ public final class AgentController: ActionExecutorDelegate {
     private var launchSettings: AgentSettings?
 
     static let staleConversationInterval: TimeInterval = 15 * 60
-    static let maxConversationTurns = 60
+    /// Every turn re-reads the whole conversation (a full <screen> per turn), so a long one slows
+    /// down the first token. A new task starts a fresh conversation past these limits.
+    static let maxConversationTurns = 20
+    static let maxConversationTokens = 50_000
+    /// Even "keep going" after the step limit starts afresh past this, well before the context
+    /// window fills up and the CLI has to compact it.
+    static let hardConversationTokens = 150_000
     /// How long a steer waits for the interrupted turn's `result` before it is sent anyway.
     var steerResultTimeout: Duration = .milliseconds(1500)
+    /// Finds the CLI off the main thread, login shell included, so the session's next launch finds
+    /// it in the cache (`ClaudeCLI.makeLaunchConfig` never asks a login shell on the main thread).
+    /// Returns whether it was found. Tests replace it.
+    var locateCLI: @MainActor (AgentSettings) async -> Bool = { await ClaudeCLI.resolve(override: $0.claudePath) != nil }
+
+    static let takeoverFeedback = "The user took over the mouse and keyboard: your commands that hadn't run yet were dropped, "
+        + "and the screen may have changed. Check it before you continue."
 
     public init(session: ClaudeSessioning, perception: Perceiving, executor: ActionExecuting, ui: AgentUI,
                 settings: @escaping @MainActor () -> AgentSettings) {
@@ -92,13 +114,20 @@ public final class AgentController: ActionExecutorDelegate {
     public func prewarm() {
         guard !session.isRunning else { return }
         do {
-            try session.start()
-            resetConversation()
-            launchSettings = settings()
-            needsRestart = false
+            try startPrewarmed()
+        } catch ClaudeSessionError.cliNotFound {
+            // Not at a usual install location. A login shell may know it, but never on the main thread.
+            resolveCLIInBackground()
         } catch {
             agentLog.info("Prewarm failed: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    private func startPrewarmed() throws {
+        try session.start()
+        resetConversation()
+        launchSettings = settings()
+        needsRestart = false
     }
 
     /// A new task when idle; otherwise steers the running task toward the new instruction.
@@ -118,7 +147,7 @@ public final class AgentController: ActionExecutorDelegate {
         executor.isPaused = false
         clearSteer()
         unsentTaskInstruction = nil
-        phaseBeforePause = nil
+        taskAwaitsCLI = false
         phaseBeforeConfirm = nil
         if turnInFlight {
             ignoredTurns += 1
@@ -144,21 +173,45 @@ public final class AgentController: ActionExecutorDelegate {
         needsRestart = false
     }
 
-    /// The user grabbed the mouse/keyboard: hold the executor until `userResumed()`.
+    /// The user grabbed the mouse/keyboard. Everything queued or still streaming was planned for the
+    /// screen as it was, so (as with a steer) it is dropped, the live turn is interrupted, and the task
+    /// carries on from a fresh look at the screen in `userResumed()`.
     /// Ignored while confirming (the user is answering the prompt) or when not busy.
     public func userTookOver() {
         guard phase.isBusy, phase != .paused, phase != .confirming else { return }
+        generation += 1
+        executor.cancelAll()
         executor.isPaused = true
-        phaseBeforePause = phase
+        if turnInFlight {
+            ignoredTurns += 1
+            session.interrupt()
+        }
+        // A steer waiting for its interrupted turn goes out on resume instead, with a fresh look.
+        steerAwaitsInterruptedResult = false
+        steerTimeoutTask?.cancel()
+        steerTimeoutTask = nil
         phase = .paused
     }
 
+    /// The user let go: look at the screen again and continue from there.
     public func userResumed() {
         guard phase == .paused else { return }
         executor.isPaused = false
-        let restored = phaseBeforePause ?? .thinking
-        phaseBeforePause = nil
-        phase = restored
+        guard !taskAwaitsCLI else {
+            phase = .starting // The first message goes out once the CLI is found.
+            return
+        }
+        let gen = generation
+        let outgoing: Outgoing
+        if unsentTaskInstruction != nil {
+            outgoing = .task
+        } else if pendingSteer != nil {
+            outgoing = .steer
+        } else {
+            outgoing = .continuation(extraFeedback: [Self.takeoverFeedback])
+        }
+        phase = session.isRunning ? .thinking : .starting
+        Task { [weak self] in await self?.observeAndSend(outgoing, wantScreenshot: false, generation: gen) }
     }
 
     /// Applies new settings: restarts the CLI right away when idle, or before the next task when busy.
@@ -229,26 +282,21 @@ public final class AgentController: ActionExecutorDelegate {
         stepCount = 0
         formatRetries = 0
         clearSteer()
-        phaseBeforePause = nil
         phaseBeforeConfirm = nil
+        taskAwaitsCLI = false
         executor.isPaused = false
         unsentTaskInstruction = instruction
         ui.agentTaskStarted(instruction)
 
-        let wasRunning = session.isRunning
-        phase = wasRunning ? .thinking : .starting
+        phase = session.isRunning ? .thinking : .starting
         do {
-            let current = settings()
-            let stale = lastActivity.map { Date().timeIntervalSince($0) > Self.staleConversationInterval } ?? false
-            if wasRunning && (needsRestart || stale || conversationTurns > Self.maxConversationTurns) {
-                try session.restart(config: nil)
-                resetConversation()
-            } else {
-                if !wasRunning { resetConversation() }
-                try session.start()
-            }
-            needsRestart = false
-            launchSettings = current
+            try launchForTask(settings())
+        } catch ClaudeSessionError.cliNotFound {
+            // Not at any of the usual install locations. A login shell may know where it is, but that
+            // lookup never runs on the main thread: the first message goes out once it's done.
+            taskAwaitsCLI = true
+            resolveCLIInBackground()
+            return
         } catch {
             fail(with: error)
             return
@@ -261,23 +309,94 @@ public final class AgentController: ActionExecutorDelegate {
         Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
     }
 
+    /// Launches the CLI for a new task, or restarts it for a fresh conversation when the current one
+    /// is stale, too long, or runs with other launch settings than `current` (e.g. a model picked just
+    /// before submitting, before the debounced `settingsChanged()` arrived).
+    private func launchForTask(_ current: AgentSettings) throws {
+        let wasRunning = session.isRunning
+        let stale = lastActivity.map { Date().timeIntervalSince($0) > Self.staleConversationInterval } ?? false
+        let launchedDifferently = launchSettings.map { !Self.sameLaunchSettings($0, current) } ?? false
+        if wasRunning && (needsRestart || stale || launchedDifferently || conversationIsTooLong) {
+            try session.restart(config: nil)
+            resetConversation()
+        } else {
+            if !wasRunning { resetConversation() }
+            try session.start()
+        }
+        needsRestart = false
+        launchSettings = current
+        lastTaskHitStepLimit = false
+    }
+
+    /// Checked between tasks, where switching to a fresh (pre-warmed) process costs nothing.
+    private var conversationIsTooLong: Bool {
+        if lastTaskHitStepLimit {
+            // "keep going" needs the history: start over only before the context would overflow.
+            return contextTokens > Self.hardConversationTokens
+        }
+        return conversationTurns > Self.maxConversationTurns || contextTokens > Self.maxConversationTokens
+    }
+
+    /// Looks for the CLI off the main thread (the login-shell lookup can take seconds), then launches
+    /// it for the waiting task, or as a prewarm.
+    private func resolveCLIInBackground() {
+        guard !resolvingCLI else { return }
+        resolvingCLI = true
+        let current = settings()
+        Task { [weak self] in
+            guard let self else { return }
+            let found = await self.locateCLI(current)
+            self.resolvingCLI = false
+            self.cliResolved(found: found)
+        }
+    }
+
+    private func cliResolved(found: Bool) {
+        guard taskAwaitsCLI else {
+            // A prewarm: launch now unless something else already did.
+            guard found, !phase.isBusy, !session.isRunning else { return }
+            do {
+                try startPrewarmed()
+            } catch {
+                agentLog.info("Prewarm failed: \(error.localizedDescription, privacy: .public)")
+            }
+            return
+        }
+        taskAwaitsCLI = false
+        guard phase.isBusy, unsentTaskInstruction != nil else { return }
+        do {
+            guard found else { throw ClaudeSessionError.cliNotFound }
+            try launchForTask(settings())
+        } catch {
+            fail(with: error)
+            return
+        }
+        guard phase != .paused else { return } // userResumed() sends it.
+        let gen = generation
+        Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
+    }
+
     private func steer(_ instruction: String) {
         executor.cancelAll()
         if phase == .paused { executor.isPaused = false }
-        phaseBeforePause = nil
         phaseBeforeConfirm = nil
         generation += 1
         let gen = generation
         stepCount = 0
         formatRetries = 0
-        phase = .thinking
 
         if let unsent = unsentTaskInstruction {
             // The task's first message hasn't gone out yet (still observing): fold the new words into it.
             unsentTaskInstruction = "\(unsent); \(instruction)"
-            Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
+            if taskAwaitsCLI {
+                phase = .starting // It goes out once the CLI is found.
+            } else {
+                phase = .thinking
+                Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
+            }
             return
         }
+        phase = .thinking
 
         pendingSteer = pendingSteer.map { "\($0); \(instruction)" } ?? instruction
         if turnInFlight {
@@ -336,15 +455,20 @@ public final class AgentController: ActionExecutorDelegate {
         let clock = ContinuousClock()
         let started = clock.now
         let upFront = Self.screenshotUpFront(policy: current.screenshotPolicy, modelAsked: wantScreenshot)
-        var observation = await perception.observe(includeScreenshot: upFront)
-        guard gen == generation else { return }
-        if !upFront, observation.screenshotJPEG == nil, observation.screenRecordingAvailable,
-           Self.needsScreenshot(policy: current.screenshotPolicy, modelAsked: wantScreenshot,
-                                observation: observation, sparseThreshold: current.sparseElementThreshold) {
-            // Observing is cheap: only pay for a screenshot once we know the element list is not enough.
-            observation = await perception.observe(includeScreenshot: true)
-            guard gen == generation else { return }
+        var observation: ScreenObservation
+        if upFront || current.screenshotPolicy == .never {
+            observation = await perception.observe(includeScreenshot: upFront)
+        } else {
+            // `.auto`: only pay for a screenshot once the element list turns out not to be enough. The
+            // perception layer decides that in the same pass, right after reading the tree.
+            let policy = current.screenshotPolicy
+            let threshold = current.sparseElementThreshold
+            observation = await perception.observe(screenshotIf: { candidate in
+                AgentController.needsScreenshot(policy: policy, modelAsked: false, observation: candidate,
+                                                sparseThreshold: threshold)
+            })
         }
+        guard gen == generation else { return }
         if current.screenshotPolicy == .never { observation.screenshotJPEG = nil }
         let perceptionMs = Self.milliseconds(started.duration(to: clock.now))
         send(outgoing, observation: observation, perceptionMs: perceptionMs)
@@ -375,6 +499,9 @@ public final class AgentController: ActionExecutorDelegate {
             fail(with: error)
             return
         }
+        var gateScreen = observation
+        gateScreen.screenshotJPEG = nil
+        screenForGate = gateScreen
 
         switch outgoing {
         case .task: unsentTaskInstruction = nil
@@ -390,7 +517,7 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     /// In `.auto` mode a screenshot is taken up front only when the model asked for one.
-    static func screenshotUpFront(policy: ScreenshotPolicy, modelAsked: Bool) -> Bool {
+    nonisolated static func screenshotUpFront(policy: ScreenshotPolicy, modelAsked: Bool) -> Bool {
         switch policy {
         case .always: return true
         case .never: return false
@@ -401,8 +528,8 @@ public final class AgentController: ActionExecutorDelegate {
     /// Whether the message for `observation` should carry a screenshot.
     /// `.auto`: when the model asked, Accessibility is unavailable, or the element list (menu bar
     /// excluded) is sparser than `sparseThreshold` — typical of games, canvases and some web apps.
-    static func needsScreenshot(policy: ScreenshotPolicy, modelAsked: Bool, observation: ScreenObservation,
-                                sparseThreshold: Int) -> Bool {
+    nonisolated static func needsScreenshot(policy: ScreenshotPolicy, modelAsked: Bool, observation: ScreenObservation,
+                                            sparseThreshold: Int) -> Bool {
         switch policy {
         case .always: return true
         case .never: return false
@@ -431,6 +558,10 @@ public final class AgentController: ActionExecutorDelegate {
         var invalid: [String] = []
         /// Text of a CLI-generated (`<synthetic>`) message, usually an error notice.
         var syntheticText: String?
+        /// The latest command that touches the UI is a `confirm`, which covers the next risky one.
+        var confirmCoversNext = false
+        /// The target of an `open` in this batch: later commands probably go to that app.
+        var openedApp: String?
     }
 
     private func handle(_ event: ClaudeEvent) {
@@ -493,6 +624,21 @@ public final class AgentController: ActionExecutorDelegate {
         turn.hadValidOutput = true
         if action.touchesUI { turn.sawUIAction = true }
         if turn.firstActionMs == nil { turn.firstActionMs = Self.elapsedMilliseconds(since: turn.sentAt) }
+        // The prompt asks for `confirm` right before anything outward-facing or destructive; when the
+        // model left it out, ask the user anyway.
+        if !turn.confirmCoversNext,
+           let question = RiskGate.question(for: action, screen: screenForGate, openedApp: turn.openedApp) {
+            executor.enqueue(.confirm(question))
+        }
+        switch action {
+        case .confirm:
+            turn.confirmCoversNext = true
+        case let .open(target):
+            turn.openedApp = target
+            turn.confirmCoversNext = false
+        default:
+            if action.touchesUI { turn.confirmCoversNext = false }
+        }
         executor.enqueue(action)
         setWorkingPhase(.acting)
     }
@@ -500,6 +646,7 @@ public final class AgentController: ActionExecutorDelegate {
     private func handleResult(_ result: TurnResult) {
         guard outstandingTurns > 0 else { return }
         lastActivity = Date()
+        if let tokens = result.conversationTokens, tokens > 0 { contextTokens = tokens }
         if ignoredTurns > 0 {
             // The result of a turn we interrupted.
             outstandingTurns -= 1
@@ -507,7 +654,20 @@ public final class AgentController: ActionExecutorDelegate {
             if ignoredTurns == 0, steerAwaitsInterruptedResult { sendPendingSteer() }
             return
         }
-        process(parser.finish())
+        if result.terminalReason == TurnResult.outputLimitReason {
+            // The reply stopped at the output limit mid-line: running that line would run a cut-off command
+            // (`click #1` of `click #12`, `type "hello wor`).
+            let cutOff = parser.pending.trimmingCharacters(in: .whitespacesAndNewlines)
+            parser.reset()
+            if !cutOff.isEmpty {
+                turn.invalid.append("your reply was cut off at the output limit, so its last line '\(cutOff)' was not run; keep replies short")
+            }
+        } else if result.isError {
+            // The task ends: a half-received last line must not run.
+            parser.reset()
+        } else {
+            process(parser.finish())
+        }
         outstandingTurns -= 1
         let finished = turn
         let gen = generation
@@ -549,6 +709,7 @@ public final class AgentController: ActionExecutorDelegate {
         let current = settings()
         guard stepCount < current.maxStepsPerTask else {
             ui.agentSaid("I paused after \(stepCount) steps. Say \"keep going\" to continue.")
+            lastTaskHitStepLimit = true
             finishTask()
             return
         }
@@ -573,7 +734,6 @@ public final class AgentController: ActionExecutorDelegate {
 
     private func finishTask() {
         executor.isPaused = false
-        phaseBeforePause = nil
         phase = .idle
         ui.agentActivity(nil)
     }
@@ -582,11 +742,22 @@ public final class AgentController: ActionExecutorDelegate {
 
     private func failTurn(_ result: TurnResult, syntheticText: String?) {
         let synthetic = syntheticText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // An API model (HTTPModelSession): its message names the provider and what to fix. Provider details
+        // in it ("requested 140123 tokens", "authorization") must not turn it into a Claude Code sign-in error.
+        if result.terminalReason == TurnResult.modelAPIErrorReason {
+            let text = (result.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            endTaskWithError(text.isEmpty ? (synthetic.isEmpty ? "The model returned an error" : synthetic) : text)
+            return
+        }
         let lowered = synthetic.lowercased()
         let isAuth = result.looksLikeAuthError || lowered.contains("login") || lowered.contains("log in")
             || lowered.contains("auth")
         let message: String
-        if isAuth {
+        let apiKeyText = [result.text ?? "", synthetic].first { $0.localizedCaseInsensitiveContains("api key") }
+        if isAuth, let apiKeyText, !apiKeyText.isEmpty {
+            // An API model (MiniMax, …): its own message names the provider and where to fix the key.
+            message = apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if isAuth {
             message = "Claude Code rejected its sign-in. Open Terminal, run claude, and sign in again."
         } else if let text = result.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
             message = text
@@ -609,7 +780,7 @@ public final class AgentController: ActionExecutorDelegate {
         executor.isPaused = false
         clearSteer()
         unsentTaskInstruction = nil
-        phaseBeforePause = nil
+        taskAwaitsCLI = false
         phaseBeforeConfirm = nil
         ui.agentError(message)
         phase = .error(message)
@@ -633,15 +804,18 @@ public final class AgentController: ActionExecutorDelegate {
     /// do this while no task is mid-flight (it is ending, or a new one is starting).
     private func resetConversation() {
         conversationTurns = 0
+        contextTokens = 0
+        lastTaskHitStepLimit = false
         lastActivity = nil
         outstandingTurns = 0
         ignoredTurns = 0
     }
 
-    /// Sets a working phase, or records it to restore after a pause or confirmation.
+    /// Sets a working phase, or records it to restore after a confirmation. A pause stays until
+    /// `userResumed()` (or a steer) moves on.
     private func setWorkingPhase(_ newPhase: AgentPhase) {
         switch phase {
-        case .paused: phaseBeforePause = newPhase
+        case .paused: break
         case .confirming: phaseBeforeConfirm = newPhase
         default: phase = newPhase
         }

@@ -53,7 +53,13 @@ final class ClaudeStreamDecoderTests: XCTestCase {
         XCTAssertFalse(r.isError)
         XCTAssertEqual(r.costUSD ?? 0, 0.0021, accuracy: 1e-12)
         XCTAssertEqual(r.cacheReadTokens, 900)
+        XCTAssertNil(r.cacheCreationTokens)
+        XCTAssertEqual(r.conversationTokens, 915)
         XCTAssertFalse(r.looksLikeAuthError)
+        let cached = #"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":5,"output_tokens":10,"cache_read_input_tokens":100,"cache_creation_input_tokens":2000}}"#
+        guard case let .result(c)? = ClaudeStreamDecoder.decode(line: cached) else { return XCTFail() }
+        XCTAssertEqual(c.cacheCreationTokens, 2000)
+        XCTAssertEqual(c.conversationTokens, 2115)
 
         let interrupted = #"{"type":"result","subtype":"error_during_execution","errors":["aborted","by user"],"terminal_reason":"interrupted"}"#
         guard case let .result(i)? = ClaudeStreamDecoder.decode(line: interrupted) else { return XCTFail() }
@@ -169,6 +175,18 @@ final class ClaudeLaunchConfigTests: XCTestCase {
         XCTAssertNil(env["CLAUDE_EFFORT"])
         XCTAssertEqual(env["ANTHROPIC_API_KEY"], "k")
         XCTAssertEqual(env["LANG"], "en_US.UTF-8")
+        // A parent session's own variables go; the user's provider and credentials stay.
+        let provider = ClaudeLaunchConfig.sanitizedEnvironment([
+            "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_SSE_PORT": "1234", "CLAUDE_CODE_USE_BEDROCK": "1",
+            "CLAUDE_CODE_USE_VERTEX": "1", "CLAUDE_CODE_SKIP_BEDROCK_AUTH": "1", "CLAUDE_CODE_OAUTH_TOKEN": "t",
+            "CLAUDE_CODE_CLIENT_CERT": "/c.pem", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "AWS_REGION": "us-east-1",
+        ])
+        XCTAssertNil(provider["CLAUDE_CODE_SESSION_ID"])
+        XCTAssertNil(provider["CLAUDE_CODE_SSE_PORT"])
+        for key in ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+                    "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "AWS_REGION"] {
+            XCTAssertNotNil(provider[key], key)
+        }
         XCTAssertEqual(env["PATH"], "/Users/me/.local/bin:/Users/me/.claude/local:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
         // No duplicates when PATH already has them.
         let again = ClaudeLaunchConfig.sanitizedEnvironment(["HOME": "/h", "PATH": "/opt/homebrew/bin:/usr/bin"])
@@ -179,8 +197,12 @@ final class ClaudeLaunchConfigTests: XCTestCase {
         XCTAssertEqual(SystemPrompt.build(), SystemPrompt.base)
         XCTAssertEqual(SystemPrompt.build(customInstructions: "  \n "), SystemPrompt.base)
         XCTAssertTrue(SystemPrompt.build(customInstructions: "Be brief").hasSuffix("# The user's preferences\nBe brief"))
-        XCTAssertEqual(TurnMessage.task("go", observation: "<screen/>"), "<screen/>\n\nUser: go")
-        XCTAssertTrue(TurnMessage.steer("stop", observation: "<s/>").contains("new instruction while you were working"))
+        XCTAssertEqual(TurnMessage.task("go", observation: "<screen/>"), "<screen/>\n\n<user>go</user>")
+        let steer = TurnMessage.steer("stop", observation: "<s/>")
+        XCTAssertTrue(steer.contains("New instruction while you were working"))
+        XCTAssertTrue(steer.hasSuffix("\n<user>stop</user>"))
+        XCTAssertTrue(SystemPrompt.base.contains("inside <user> tags"))
+        XCTAssertTrue(SystemPrompt.base.contains("key shift+enter"))
         XCTAssertTrue(TurnMessage.continuation(observation: "<s/>").hasPrefix("<s/>\n\nContinue the task."))
         let reminder = TurnMessage.formatReminder(observation: "<s/>", problems: ["a", "b", "c", "d"])
         XCTAssertTrue(reminder.contains("(a; b; c)"))

@@ -40,9 +40,128 @@ enum UIEditingShortcuts {
     }
 }
 
+// MARK: - Freefall's own input
+
+/// Recognizes keyboard and mouse events Freefall posted itself (stamped with
+/// `SyntheticInput.eventTag`). Freefall's windows drop them: the agent must never type into,
+/// submit, approve or click its own panel or settings, whichever window is key or under the pointer.
+@MainActor
+enum UISyntheticInputFilter {
+    static func isSynthetic(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .keyDown, .keyUp, .flagsChanged,
+             .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+             .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+             .otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel:
+            return event.cgEvent?.getIntegerValueField(.eventSourceUserData) == SyntheticInput.eventTag
+        default:
+            return false
+        }
+    }
+}
+
+// MARK: - Agent pointer
+
+/// The overlay announces every point the agent's pointer heads for (the executor moves the cursor
+/// badge there before it clicks, drags or scrolls), so the command panel can let those clicks
+/// through to the app below it. Posted synchronously on the main thread.
+enum UIAgentPointer {
+    static let willMoveNotification = Notification.Name("app.freefall.ui.agentPointerWillMove")
+
+    static func postWillMove(to point: CGPoint, duration: TimeInterval) {
+        NotificationCenter.default.post(name: willMoveNotification, object: nil, userInfo: [
+            "point": NSValue(point: point),
+            "duration": duration,
+        ])
+    }
+
+    /// The target (Quartz global) and glide duration of a `willMoveNotification`.
+    static func move(from notification: Notification) -> (point: CGPoint, duration: TimeInterval)? {
+        guard let value = notification.userInfo?["point"] as? NSValue else { return nil }
+        return (value.pointValue, notification.userInfo?["duration"] as? TimeInterval ?? 0)
+    }
+}
+
+// MARK: - Activation
+
+/// Hands activation back to the app the user was working in. Settings, onboarding and a normal
+/// launch can leave Freefall active; while it is, every keystroke (the agent's included) goes to
+/// Freefall instead of the app the agent operates (the same app perception targets).
+@MainActor
+enum UIActivation {
+    private static let ownPID = ProcessInfo.processInfo.processIdentifier
+    private static var lastExternalApp: NSRunningApplication?
+    private static var observer: NSObjectProtocol?
+
+    /// Starts remembering the most recently activated app that isn't Freefall. Idempotent.
+    static func startTracking() {
+        guard observer == nil else { return }
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { UIActivation.remember(app) }
+        }
+        remember(NSWorkspace.shared.frontmostApplication)
+    }
+
+    private static func remember(_ app: NSRunningApplication?) {
+        guard let app, app.processIdentifier != ownPID else { return }
+        lastExternalApp = app
+    }
+
+    /// If Freefall is the active app, activates the last other app (Finder if none is known).
+    static func yieldToPreviousApp() {
+        guard NSApp.isActive else { return }
+        let previous = lastExternalApp.flatMap { $0.isTerminated ? nil : $0 }
+            ?? NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.finder" }
+        guard let previous else {
+            NSApp.deactivate()
+            return
+        }
+        NSApp.yieldActivation(to: previous)
+        previous.activate()
+    }
+}
+
+extension NSWindow {
+    /// Debug (`--panel-snapshot`): renders the content view to a PNG and describes its size.
+    func uiDebugSnapshot(to url: URL) -> String {
+        guard let view = contentView,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return "no content view" }
+        view.layoutSubtreeIfNeeded()
+        view.cacheDisplay(in: view.bounds, to: rep)
+        // The content may be transparent (the window draws its background): put it on that background,
+        // or light text on a transparent PNG is invisible.
+        var background = NSColor.windowBackgroundColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            // Resolve the dynamic color for this window's light/dark appearance.
+            background = (backgroundColor ?? .windowBackgroundColor).usingColorSpace(.sRGB) ?? .gray
+        }
+        let image = NSImage(size: view.bounds.size)
+        image.lockFocus()
+        background.setFill()
+        NSRect(origin: .zero, size: view.bounds.size).fill()
+        rep.draw(in: NSRect(origin: .zero, size: view.bounds.size), from: .zero, operation: .sourceOver,
+                 fraction: 1, respectFlipped: false, hints: nil)
+        image.unlockFocus()
+        guard let tiff = image.tiffRepresentation, let flattened = NSBitmapImageRep(data: tiff),
+              let png = flattened.representation(using: .png, properties: [:]), (try? png.write(to: url)) != nil else {
+            return "could not write \(url.path)"
+        }
+        return "window \(frame) view \(view.bounds)"
+    }
+}
+
 /// A standard titled window that supports editing shortcuts and ⌘W without an app menu.
 final class UIEditableWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        if UISyntheticInputFilter.isSynthetic(event) { return }
+        super.sendEvent(event)
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if UISyntheticInputFilter.isSynthetic(event) { return true }
         if super.performKeyEquivalent(with: event) { return true }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
         if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w", styleMask.contains(.closable) {

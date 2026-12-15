@@ -46,7 +46,7 @@ final class AgentControllerTests: XCTestCase {
         await waitUntil { session.sent.count == 1 }
         let first = session.sentTexts[0]
         XCTAssertTrue(first.contains("<screen"))
-        XCTAssertTrue(first.hasSuffix("User: open safari"))
+        XCTAssertTrue(first.hasSuffix("<user>open safari</user>"))
         XCTAssertNil(session.sent[0].image)
         XCTAssertEqual(perception.calls, [false])
         XCTAssertEqual(controller.phase, .thinking)
@@ -115,6 +115,38 @@ final class AgentControllerTests: XCTestCase {
         await waitUntil { session.sent.count == 2 }
     }
 
+    func testLineCutOffByTheOutputLimitDoesNotRun() async {
+        await startTask()
+        // An API model stopped at max_tokens mid-line: no messageStop, a result saying so.
+        session.push(.messageStart, .textDelta("click #1\nclick #1"))
+        XCTAssertEqual(executor.enqueued, [click(1)])
+        session.push(.assistant(text: "click #1\nclick #1", synthetic: false),
+                     .result(TurnResult(isError: false, subtype: "success", text: "click #1\nclick #1",
+                                        terminalReason: TurnResult.outputLimitReason)))
+        XCTAssertEqual(executor.enqueued, [click(1)], "the cut-off 'click #1' (of 'click #12') never runs")
+        await waitUntil("continuation") { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].contains("cut off at the output limit"), session.sentTexts[1])
+        XCTAssertTrue(session.sentTexts[1].contains("'click #1' was not run"), session.sentTexts[1])
+    }
+
+    func testPartialLineOfAFailedTurnDoesNotRun() async {
+        await startTask()
+        session.push(.messageStart, .textDelta("type \"hello wor"))
+        session.push(.result(TurnResult(isError: true, subtype: "error", text: "The connection to MiniMax was lost. Try again.",
+                                        terminalReason: TurnResult.modelAPIErrorReason)))
+        XCTAssertTrue(executor.enqueued.isEmpty, "a half-received line never runs")
+        XCTAssertEqual(ui.errors, ["The connection to MiniMax was lost. Try again."])
+    }
+
+    func testAPIModelErrorsAreShownAsIsNotAsAClaudeSignInProblem() async {
+        await startTask()
+        let message = "Groq rejected the request (400). Details: Please reduce the length of the messages: requested 140123 tokens; authorization header ok"
+        session.push(.assistant(text: message, synthetic: true),
+                     .result(TurnResult(isError: true, subtype: "error", text: message,
+                                        terminalReason: TurnResult.modelAPIErrorReason)))
+        XCTAssertEqual(ui.errors, [message])
+    }
+
     func testProseOnlyReplyEndsTheTask() async {
         await startTask("where is the wifi menu?")
         session.reply("The Wi-Fi menu is at the top right of the screen.")
@@ -172,7 +204,7 @@ final class AgentControllerTests: XCTestCase {
         // "keep going" is a new task in the same conversation.
         controller.submit("keep going", source: .voice)
         await waitUntil { session.sent.count == 4 }
-        XCTAssertTrue(session.sentTexts[3].hasSuffix("User: keep going"))
+        XCTAssertTrue(session.sentTexts[3].hasSuffix("<user>keep going</user>"))
         XCTAssertEqual(session.restarts, 0)
     }
 
@@ -207,8 +239,8 @@ final class AgentControllerTests: XCTestCase {
 
         session.push(.result(.interrupted))
         await waitUntil("steer message") { session.sent.count == 2 }
-        XCTAssertTrue(session.sentTexts[1].contains("new instruction while you were working"))
-        XCTAssertTrue(session.sentTexts[1].hasSuffix("actually open notes"))
+        XCTAssertTrue(session.sentTexts[1].contains("New instruction while you were working"))
+        XCTAssertTrue(session.sentTexts[1].hasSuffix("<user>actually open notes</user>"))
         XCTAssertTrue(session.sentTexts[1].contains("<screen"))
         XCTAssertTrue(ui.errors.isEmpty, "the interrupted result is not an error")
 
@@ -225,7 +257,7 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertEqual(session.interrupts, 1)
         session.push(.result(.interrupted))
         await waitUntil { session.sent.count == 2 }
-        XCTAssertTrue(session.sentTexts[1].hasSuffix("b; c"))
+        XCTAssertTrue(session.sentTexts[1].hasSuffix("<user>b; c</user>"))
     }
 
     func testSteerTimeoutSendsWithoutResult() async {
@@ -236,7 +268,7 @@ final class AgentControllerTests: XCTestCase {
         await settle(20)
         XCTAssertEqual(session.sent.count, 1)
         await waitUntil("steer after timeout") { session.sent.count == 2 }
-        XCTAssertTrue(session.sentTexts[1].hasSuffix("b"))
+        XCTAssertTrue(session.sentTexts[1].hasSuffix("<user>b</user>"))
         // The late result of the interrupted turn is still consumed, then the steer turn is live.
         session.push(.textDelta("click #9\n"), .result(.interrupted))
         XCTAssertTrue(executor.enqueued.isEmpty)
@@ -257,8 +289,8 @@ final class AgentControllerTests: XCTestCase {
         perception.release()
         await settle()
         XCTAssertEqual(session.sent.count, 2, "the abandoned continuation is never sent")
-        XCTAssertTrue(session.sentTexts[1].contains("new instruction while you were working"))
-        XCTAssertTrue(session.sentTexts[1].hasSuffix("b"))
+        XCTAssertTrue(session.sentTexts[1].contains("New instruction while you were working"))
+        XCTAssertTrue(session.sentTexts[1].hasSuffix("<user>b</user>"))
     }
 
     func testSteerBeforeFirstMessageFoldsIntoTask() async {
@@ -270,7 +302,7 @@ final class AgentControllerTests: XCTestCase {
         perception.release()
         await settle()
         XCTAssertEqual(session.sent.count, 1)
-        XCTAssertTrue(session.sentTexts[0].hasSuffix("User: open safari; no, chrome"))
+        XCTAssertTrue(session.sentTexts[0].hasSuffix("<user>open safari; no, chrome</user>"))
     }
 
     func testStopIgnoresTheRestOfTheTurn() async {
@@ -350,6 +382,28 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertEqual(controller.phase, .thinking)
     }
 
+    func testRiskyClickWithoutConfirmAsksFirst() async {
+        perception.labels = [9: "Send"]
+        ui.confirmAnswer = false
+        await startTask("email sam")
+        session.reply("click #9\n")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(executor.enqueued, [.confirm("Click “Send” in TestApp?"), click(9)])
+        XCTAssertEqual(ui.questions, ["Click “Send” in TestApp?"])
+        XCTAssertFalse(executor.performed.contains(click(9)))
+        XCTAssertEqual(ui.said.last, "Okay, I stopped there.")
+    }
+
+    func testModelsOwnConfirmIsNotAskedTwice() async {
+        perception.labels = [9: "Send"]
+        await startTask("email sam")
+        session.reply("confirm \"Send the email to Sam?\"\nsay \"Sending\"\nclick #9\nclick #9\n")
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(ui.questions, ["Send the email to Sam?", "Click “Send” in TestApp?"],
+                       "a confirm covers the next risky command only")
+        XCTAssertEqual(executor.performed.filter { $0 == click(9) }.count, 2)
+    }
+
     // MARK: Errors
 
     func testAuthErrorFromRealCLIOutput() async throws {
@@ -402,14 +456,83 @@ final class AgentControllerTests: XCTestCase {
         await waitUntil { session.sent.count == AgentController.maxConversationTurns + 2 }
     }
 
+    func testLargeConversationStartsFreshBeforeTheNextTask() async {
+        await startTask()
+        let usage = TurnResult(isError: false, subtype: "success", inputTokens: 40, outputTokens: 200,
+                               cacheReadTokens: 45_000, cacheCreationTokens: 6_000)
+        session.reply("say \"hi\"", result: usage)
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(session.restarts, 0)
+        controller.submit("next", source: .typed)
+        XCTAssertEqual(session.restarts, 1, "over the token budget after a single turn")
+        await waitUntil { session.sent.count == 2 }
+    }
+
+    func testKeepGoingAfterTheStepLimitKeepsTheConversation() async {
+        settings.maxStepsPerTask = 0
+        let big = TurnResult(isError: false, subtype: "success", cacheReadTokens: 80_000)
+        await startTask()
+        session.reply("click #1\n", result: big)
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(ui.said.last, "I paused after 0 steps. Say \"keep going\" to continue.")
+        controller.submit("keep going", source: .typed)
+        XCTAssertEqual(session.restarts, 0, "keep going needs the history")
+        await waitUntil { session.sent.count == 2 }
+        session.reply("say \"ok\"", result: big)
+        await waitUntil { controller.phase == .idle }
+        controller.submit("something else", source: .typed)
+        XCTAssertEqual(session.restarts, 1)
+    }
+
     func testCLINotFound() async {
         session.startError = ClaudeSessionError.cliNotFound
+        var lookups = 0
+        controller.locateCLI = { _ in lookups += 1; return false }
         controller.submit("open safari", source: .typed)
+        XCTAssertEqual(controller.phase, .starting, "a login-shell lookup runs off the main thread first")
+        XCTAssertTrue(ui.errors.isEmpty)
         let expected = "Claude Code CLI not found. Install Claude Code, then run claude auth login in Terminal."
+        await waitUntil { !ui.errors.isEmpty }
         XCTAssertEqual(ui.errors, [expected])
         XCTAssertEqual(controller.phase, .error(expected))
+        XCTAssertEqual(lookups, 1)
         await settle()
         XCTAssertTrue(session.sent.isEmpty)
+    }
+
+    func testCLIFoundByTheBackgroundLookupStartsTheTask() async {
+        session.startError = ClaudeSessionError.cliNotFound
+        controller.locateCLI = { [unowned self] _ in
+            try? await Task.sleep(for: .milliseconds(30))
+            self.session.startError = nil // The lookup filled the cache: the next launch works.
+            return true
+        }
+        controller.submit("open safari", source: .typed)
+        controller.submit("in a private window", source: .typed) // Folds into the waiting first message.
+        XCTAssertEqual(controller.phase, .starting)
+        await waitUntil { session.sent.count == 1 }
+        XCTAssertTrue(session.sentTexts[0].hasSuffix("<user>open safari; in a private window</user>"))
+        XCTAssertEqual(session.starts, 1)
+        await settle()
+        XCTAssertEqual(session.sent.count, 1)
+        XCTAssertTrue(ui.errors.isEmpty)
+    }
+
+    func testPrewarmLooksForTheCLIInTheBackground() async {
+        session.startError = ClaudeSessionError.cliNotFound
+        var lookups = 0
+        controller.locateCLI = { [unowned self] _ in
+            lookups += 1
+            self.session.startError = nil
+            return true
+        }
+        controller.prewarm()
+        controller.prewarm() // One lookup at a time.
+        XCTAssertFalse(session.isRunning)
+        await waitUntil { session.isRunning }
+        XCTAssertEqual(lookups, 1)
+        XCTAssertEqual(session.starts, 1)
+        XCTAssertEqual(controller.phase, .idle)
     }
 
     func testSessionTerminationWhileBusy() async {
@@ -434,19 +557,75 @@ final class AgentControllerTests: XCTestCase {
 
     // MARK: Takeover
 
-    func testUserTakeOverPausesAndResumes() async {
+    func testUserTakeOverDropsStaleCommandsAndResumesFromAFreshLook() async {
         await startTask()
         session.push(.messageStart, .textDelta("click #1\n"))
         XCTAssertEqual(controller.phase, .acting)
+        let cancelsBefore = executor.cancelCount
         controller.userTookOver()
         XCTAssertTrue(executor.isPaused)
         XCTAssertEqual(controller.phase, .paused)
-        session.push(.textDelta("click #2\n"))
-        XCTAssertEqual(controller.phase, .paused, "streaming continues without leaving the pause")
-        XCTAssertEqual(executor.enqueued, [click(1), click(2)])
+        XCTAssertGreaterThan(executor.cancelCount, cancelsBefore, "queued commands were planned for the old screen")
+        XCTAssertEqual(session.interrupts, 1)
+        // The rest of the interrupted turn is ignored.
+        session.push(.textDelta("type \"Hi Sam\\n\"\n"), .messageStop, .result(.interrupted))
+        XCTAssertEqual(executor.enqueued, [click(1)])
+        XCTAssertEqual(controller.phase, .paused)
+        await settle()
+        XCTAssertEqual(session.sent.count, 1, "nothing is sent while the user is in control")
+
         controller.userResumed()
         XCTAssertFalse(executor.isPaused)
-        XCTAssertEqual(controller.phase, .acting)
+        XCTAssertEqual(controller.phase, .thinking)
+        await waitUntil("continuation after resume") { session.sent.count == 2 }
+        let resumed = session.sentTexts[1]
+        XCTAssertTrue(resumed.contains("Window 2"), "a fresh observation")
+        XCTAssertTrue(resumed.contains("The user took over the mouse and keyboard"))
+        XCTAssertTrue(resumed.hasSuffix("Continue the task. Reply with commands only."))
+        session.reply("click #3\ndone")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(executor.enqueued, [click(1), click(3)])
+    }
+
+    func testTakeoverBetweenTurnsAbandonsTheContinuation() async {
+        await startTask()
+        perception.holdNext = true
+        session.reply("click #1\n")
+        await waitUntil("continuation observing") { perception.isHolding }
+        controller.userTookOver()
+        perception.release()
+        await settle()
+        XCTAssertEqual(session.sent.count, 1, "the continuation planned before the takeover is dropped")
+        controller.userResumed()
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].contains("The user took over the mouse and keyboard"))
+    }
+
+    func testTakeoverBeforeTheFirstMessageSendsTheTaskOnResume() async {
+        perception.holdNext = true
+        controller.submit("open safari", source: .typed)
+        await waitUntil { perception.isHolding }
+        controller.userTookOver()
+        perception.release()
+        await settle()
+        XCTAssertTrue(session.sent.isEmpty)
+        controller.userResumed()
+        await waitUntil { session.sent.count == 1 }
+        XCTAssertTrue(session.sentTexts[0].hasSuffix("<user>open safari</user>"))
+    }
+
+    func testSteerWhilePausedEndsThePause() async {
+        await startTask("a")
+        session.push(.messageStart, .textDelta("click #1\n"))
+        controller.userTookOver()
+        session.push(.result(.interrupted))
+        controller.submit("b", source: .typed)
+        XCTAssertFalse(executor.isPaused)
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].hasSuffix("<user>b</user>"))
+        controller.userResumed() // Late idle notification: nothing more to do.
+        await settle()
+        XCTAssertEqual(session.sent.count, 2)
     }
 
     func testTakeoverIgnoredWhenIdle() {
@@ -514,6 +693,19 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertNil(session.sent[2].image)
     }
 
+    func testPerceptionCanDecideOnTheScreenshotInOnePass() async {
+        let onePass = OnePassPerception()
+        let session = MockSession()
+        let controller = AgentController(session: session, perception: onePass, executor: MockExecutor(), ui: MockUI(),
+                                         settings: { [unowned self] in self.settings })
+        controller.submit("play", source: .typed)
+        await waitUntil { session.sent.count == 1 }
+        XCTAssertEqual(onePass.onePassCalls, 1)
+        XCTAssertEqual(onePass.plainCalls, 0, "no second observation")
+        XCTAssertNotNil(session.sent[0].image)
+        withExtendedLifetime(controller) {}
+    }
+
     func testScreenshotDecisionTable() {
         let rich = ScreenObservation(appName: "A", canvas: .unknown, elements: (0..<10).map {
             UIElementInfo(id: $0, role: "AXButton", label: "", frame: .zero)
@@ -567,6 +759,16 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertEqual(session.restarts, 1)
     }
 
+    func testModelPickedJustBeforeSubmittingIsUsed() async {
+        controller.prewarm()
+        settings.model = "opus" // The debounced settingsChanged() hasn't arrived yet.
+        controller.submit("open safari", source: .typed)
+        XCTAssertEqual(session.restarts, 1, "the prewarmed process runs the old model")
+        await waitUntil { session.sent.count == 1 }
+        controller.settingsChanged() // The late notification has nothing left to do.
+        XCTAssertEqual(session.restarts, 1)
+    }
+
     func testSettingsChangedWhileBusyRestartsBeforeNextTask() async {
         await startTask()
         settings.model = "opus"
@@ -578,5 +780,24 @@ final class AgentControllerTests: XCTestCase {
         controller.submit("next", source: .typed)
         XCTAssertEqual(session.restarts, 1)
         await waitUntil { session.sent.count == 2 }
+    }
+}
+
+/// A perception layer that decides on the screenshot within one observation.
+@MainActor
+private final class OnePassPerception: Perceiving {
+    private(set) var onePassCalls = 0
+    private(set) var plainCalls = 0
+
+    func observe(includeScreenshot: Bool) async -> ScreenObservation {
+        plainCalls += 1
+        return ScreenObservation(appName: "Game", canvas: .unknown, screenshotJPEG: includeScreenshot ? Data([0xFF]) : nil)
+    }
+
+    func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool) async -> ScreenObservation {
+        onePassCalls += 1
+        var observation = ScreenObservation(appName: "Game", canvas: .unknown)
+        if needsScreenshot(observation) { observation.screenshotJPEG = Data([0xFF, 0xD8]) }
+        return observation
     }
 }

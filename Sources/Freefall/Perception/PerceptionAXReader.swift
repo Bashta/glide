@@ -181,6 +181,8 @@ private final class PerceptionAXTraversal {
     private static let maxOpenMenuItems = 150
     /// Children counts above this make tables/lists ask for their visible children only.
     private static let largeContainerThreshold = 40
+    /// Timed-out requests after which the app counts as not answering.
+    private static let maxTimeouts = 3
     /// A queued-behind traversal still gets this much time.
     private static let minimumBudgetNanos: UInt64 = 50_000_000
     /// A row/heading waiting for a label accepts text from descendants at most this deep below it.
@@ -215,6 +217,8 @@ private final class PerceptionAXTraversal {
         var ownerDistance: Int
         var context: Context
         var filter: Filter
+        /// Read with the light batch (a scroll area's content: often a text area or a big table).
+        var lightRead: Bool
     }
 
     private struct Candidate {
@@ -253,6 +257,7 @@ private final class PerceptionAXTraversal {
     private let deadline: UInt64
     private let cancel: PerceptionCancelFlag
     private let nodeAttributes = PerceptionAX.nodeAttributeNames as CFArray
+    private let lightNodeAttributes = PerceptionAX.lightNodeAttributeNames as CFArray
     private let labelAttributes = PerceptionAX.labelAttributeNames as CFArray
 
     private var queue: [Item] = []
@@ -263,6 +268,7 @@ private final class PerceptionAXTraversal {
     private var timeouts = 0
     private var truncated = false
     private var sawFocusedElement = false
+    private var focusedElementTimedOut = false
 
     init(state: PerceptionAXAppState, display: CGRect, screens: [CGRect], deadline: UInt64, cancel: PerceptionCancelFlag) {
         self.state = state
@@ -303,7 +309,7 @@ private final class PerceptionAXTraversal {
 
     private func enqueue(_ element: AXUIElement, preread: PerceptionAXNode? = nil, depth: Int, clip: CGRect,
                          rootBounds: CGRect, parentLabel: String = "", labelOwner: Int? = nil,
-                         ownerDistance: Int = 0, context: Context, filter: Filter = .none) {
+                         ownerDistance: Int = 0, context: Context, filter: Filter = .none, lightRead: Bool = false) {
         guard queue.count - head < Self.maxQueued else {
             truncated = true
             return
@@ -311,12 +317,13 @@ private final class PerceptionAXTraversal {
         guard seen.insert(ElementKey(element: element)).inserted else { return }
         queue.append(Item(element: element, preread: preread, depth: depth, clip: clip, rootBounds: rootBounds,
                           parentLabel: parentLabel, labelOwner: labelOwner, ownerDistance: ownerDistance,
-                          context: context, filter: filter))
+                          context: context, filter: filter, lightRead: lightRead))
     }
 
     private func walk() {
         while head < queue.count {
-            if budgetExhausted {
+            // Repeated timeouts mean the app stopped answering; don't burn the budget on it.
+            if budgetExhausted || timeouts >= Self.maxTimeouts {
                 truncated = true
                 break
             }
@@ -326,12 +333,19 @@ private final class PerceptionAXTraversal {
             if let preread = item.preread {
                 node = preread
             } else {
-                let (read, error) = PerceptionAX.readNode(item.element, attributes: nodeAttributes)
+                // A whole document or scrollback in AXValue, or every row of a big table in
+                // AXChildren, can take the app longer to build than the messaging timeout. Such
+                // elements (and the focused one, often a text area) skip both in the batch, and
+                // `process` fetches what it shows with a size limit.
+                let isFocusedElement = state.focusedElement.map { CFEqual($0, item.element) } ?? false
+                let light = item.lightRead || isFocusedElement
+                let attributes = light ? lightNodeAttributes : nodeAttributes
+                let (read, error) = PerceptionAX.readNode(item.element, attributes: attributes, light: light)
                 visits += 1
                 if error == .cannotComplete {
-                    // Repeated timeouts mean the app stopped answering; don't burn the budget on it.
                     timeouts += 1
-                    if timeouts >= 3 {
+                    if isFocusedElement { focusedElementTimedOut = true }
+                    if timeouts >= Self.maxTimeouts {
                         truncated = true
                         break
                     }
@@ -350,6 +364,7 @@ private final class PerceptionAXTraversal {
     }
 
     private func process(_ item: Item, _ node: PerceptionAXNode) {
+        var node = node
         let role = node.role
         switch item.filter {
         case .none:
@@ -383,6 +398,19 @@ private final class PerceptionAXTraversal {
         }
 
         let ownLabel = PerceptionAX.label(of: node)
+        // A light read left out the value and the children: fetch only what this node shows.
+        var childrenPending = node.isPartial
+        if node.isPartial {
+            let showsValue = role == "AXStaticText" || (role == "AXCell" && ownLabel.isEmpty)
+                || (visibleFrame != nil && PerceptionAX.valueRoles.contains(role))
+            if showsValue { readDeferredValue(item.element, into: &node) }
+            let labelsFromChildren = role == "AXMenuItem" || role == "AXMenuBarItem"
+                || PerceptionAX.childLabelRoles.contains(role)
+            if visibleFrame != nil, ownLabel.isEmpty, labelsFromChildren {
+                node.children = readDeferredChildren(item.element, role: role)
+                childrenPending = false
+            }
+        }
         let inMenu = item.context == .menu
         var descend = !PerceptionAX.leafRoles.contains(role)
         var childFilter = Filter.none
@@ -456,14 +484,17 @@ private final class PerceptionAXTraversal {
             }
         }
 
-        guard descend, item.depth < Self.maxDepth, !node.children.isEmpty else { return }
+        guard descend, item.depth < Self.maxDepth else { return }
         var children = node.children
-        if children.count > Self.largeContainerThreshold,
-           let attribute = PerceptionAX.visibleChildrenAttribute(for: role) {
+        if childrenPending {
+            children = readDeferredChildren(item.element, role: role)
+        } else if children.count > Self.largeContainerThreshold,
+                  let attribute = PerceptionAX.visibleChildrenAttribute(for: role) {
             let visible = PerceptionAX.copyElements(item.element, attribute: attribute)
             visits += 1
             if !visible.isEmpty { children = visible }
         }
+        guard !children.isEmpty else { return }
         let owner: Int?
         let distance: Int
         if let newOwner {
@@ -478,11 +509,40 @@ private final class PerceptionAXTraversal {
         }
         let context: Context = role == "AXMenu" ? .menu : (role == "AXMenuBar" ? .menuBar : item.context)
         let parentLabel = ownLabel.isEmpty ? item.parentLabel : ownLabel
+        // A scroll area's content is where text areas and big tables live.
+        let lightChildren = role == "AXScrollArea"
         for child in children {
             enqueue(child, depth: item.depth + 1, clip: childClip, rootBounds: item.rootBounds,
                     parentLabel: parentLabel, labelOwner: owner, ownerDistance: distance,
-                    context: context, filter: childFilter)
+                    context: context, filter: childFilter, lightRead: lightChildren)
         }
+    }
+
+    /// The value a light read left out (never read for secure fields).
+    private func readDeferredValue(_ element: AXUIElement, into node: inout PerceptionAXNode) {
+        guard !PerceptionAX.isSecure(role: node.role, subrole: node.subrole) else { return }
+        visits += 1
+        let (value, error) = PerceptionAX.readValue(element, characterCount: node.characterCount,
+                                                    limit: PerceptionAX.valueLimit)
+        if error == .cannotComplete { timeouts += 1 }
+        node.value = value
+    }
+
+    /// The children a light read left out. A big table or list gives only its visible rows,
+    /// without first sending every row; anything else is capped at what the queue could take.
+    private func readDeferredChildren(_ element: AXUIElement, role: String) -> [AXUIElement] {
+        let visibleAttribute = PerceptionAX.visibleChildrenAttribute(for: role)
+        visits += 1
+        let (children, error) = PerceptionAX.copyElements(
+            element, attribute: "AXChildren",
+            maxCount: visibleAttribute == nil ? Self.maxQueued : Self.largeContainerThreshold + 1)
+        if error == .cannotComplete { timeouts += 1 }
+        guard children.count > Self.largeContainerThreshold, let visibleAttribute else { return children }
+        visits += 1
+        let visible = PerceptionAX.copyElements(element, attribute: visibleAttribute)
+        if !visible.isEmpty { return visible }
+        visits += 1
+        return PerceptionAX.copyElements(element, attribute: "AXChildren", maxCount: Self.maxQueued).elements
     }
 
     private func handleText(_ item: Item, _ node: PerceptionAXNode, visibleFrame: CGRect?, focused: Bool) {
@@ -542,14 +602,20 @@ private final class PerceptionAXTraversal {
         return ""
     }
 
-    /// The focused control matters most; if the budget ran out before reaching it, read it directly.
+    /// The focused control matters most; if the budget ran out before reaching it, read it directly
+    /// (light, so a big text area costs no more than a small one). Not if reading it already timed
+    /// out or the app stopped answering: that would only wait out the timeout again.
     private func addFocusedElementIfMissed() {
-        guard !sawFocusedElement, let element = state.focusedElement, !cancel.isCancelled else { return }
-        let (node, _) = PerceptionAX.readNode(element, attributes: nodeAttributes)
-        guard let node, PerceptionAX.isInteractive(role: node.role, subrole: node.subrole),
+        guard !sawFocusedElement, !focusedElementTimedOut, timeouts < Self.maxTimeouts,
+              let element = state.focusedElement, !cancel.isCancelled else { return }
+        let (read, _) = PerceptionAX.readNode(element, attributes: lightNodeAttributes, light: true)
+        guard var node = read, PerceptionAX.isInteractive(role: node.role, subrole: node.subrole),
               let frame = node.usableFrame else { return }
         let visible = frame.intersection(state.windowFrame?.intersection(screensUnion) ?? screensUnion)
         guard !visible.isNull, visible.width >= 1, visible.height >= 1 else { return }
+        if PerceptionAX.valueRoles.contains(node.role), !cancel.isCancelled {
+            readDeferredValue(element, into: &node)
+        }
         add(Candidate(element: element, role: node.role, subrole: node.subrole, label: PerceptionAX.label(of: node),
                       value: PerceptionAX.valueRoles.contains(node.role) ? node.value : nil, frame: visible,
                       enabled: node.enabled, focused: true, selected: node.selected, isMenuBarItem: false,

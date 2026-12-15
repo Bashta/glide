@@ -16,7 +16,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: CommandPanelController!
     private var speaker: ReplySpeaker!
     private var uiFanout: AgentUIFanout!
-    private var session: ClaudeSession!
+    private var session: ModelSessionRouter!
+    private let apiKeys = APIKeyStore.shared
     private var agent: AgentController!
     private var speech: SpeechListener!
     private var activity: UserActivityMonitor!
@@ -28,10 +29,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var annotationFadeTask: Task<Void, Never>?
 
+    /// The auto-detected `claude` binary. Detection can ask a login shell (up to several seconds),
+    /// so it only runs off the main thread; the session's launch config just reads the result.
+    private var detectedClaudePath: String?
+    private var claudeLookup: Task<Void, Never>?
+
+    /// The API model the HTTP backend's conversation started with (and its provider), so a model picked
+    /// in the middle of a task applies to the next task instead of the rest of this one.
+    private var launchedAPI: (presetID: String, config: HTTPModelConfig)?
+    /// Whether the panel shows a setup hint, and when it was last re-checked because the panel opened
+    /// or a task ended.
+    private var showsSetupHint = false
+    private var lastHintRefresh: ContinuousClock.Instant?
+
     // MARK: Launch
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let arguments = CommandLine.arguments
+
+        #if !DEBUG
+        // The debug modes act with the app's own Accessibility and Screen Recording permissions and use the
+        // saved keys, so a release build never runs them: any process could otherwise launch the app with
+        // flags to read the screen, operate the Mac or send a key elsewhere. Build with `swift run` to use them.
+        if let flag = DebugOptions.modeFlags.first(where: arguments.contains) {
+            FileHandle.standardError.write(Data("\(flag) is only available in debug builds: swift run Freefall \(flag) …\n".utf8))
+            exit(2)
+        }
+        #endif
 
         if arguments.contains("--bench") {
             Task { [settings] in
@@ -40,18 +64,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        if arguments.contains("--list-models") {
+            Task { [settings] in exit(await ModelListing.run(arguments: arguments, settings: settings)) }
+            return
+        }
+        // The snapshot must never touch the Keychain (it could show a password prompt nobody answers).
+        if arguments.contains("--panel-snapshot") { apiKeys.usesKeychain = false }
 
         permissions = PermissionsManager()
         perception = PerceptionEngine(settings: settings)
         overlay = OverlayController()
         executor = ActionExecutor(resolver: perception, overlay: overlay, settings: settings)
+
+        // Debug modes that run the agent without the panel (so they never read other providers' keys).
+        if arguments.contains("--dry-run") {
+            let task = DebugOptions.value(after: "--dry-run", in: arguments) ?? "What's on my screen?"
+            let options = DebugOptions(arguments: arguments)
+            perception.start()
+            Task { [settings, perception] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let perception else { exit(1) }
+                exit(await DryRun.run(task: task, options: options, settings: settings, perception: perception))
+            }
+            return
+        }
+        if arguments.contains("--run-task") {
+            perception.start()
+            Task { [settings, perception, executor, permissions] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let perception, let executor, let permissions else { exit(1) }
+                exit(await TaskRunner.run(arguments: arguments, settings: settings, perception: perception,
+                                          executor: executor, permissions: permissions))
+            }
+            return
+        }
+
         panel = CommandPanelController(settings: settings)
         speaker = ReplySpeaker(settings: settings)
         speech = SpeechListener(settings: settings)
         uiFanout = AgentUIFanout(panel: panel, speaker: speaker, speech: speech)
 
         let settings = self.settings
-        session = ClaudeSession(configProvider: { ClaudeCLI.makeLaunchConfig(settings: settings.agentSettings) })
+        // Runs on the main actor at launch and on every hotkey press, so it must never block.
+        session = ModelSessionRouter(
+            wantsAPI: { settings.apiPreset != nil },
+            makeClaude: { [weak self] in ClaudeSession(configProvider: { [weak self] in self?.claudeLaunchConfig() }) },
+            makeHTTP: { [weak self] in HTTPModelSession(configProvider: { [weak self] in self?.httpSessionConfig() }) })
         agent = AgentController(session: session, perception: perception, executor: executor, ui: uiFanout,
                                 settings: { settings.agentSettings })
 
@@ -61,15 +119,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             dumpScreenAndExit()
             return
         }
-        if let i = arguments.firstIndex(of: "--dry-run") {
-            let task = i + 1 < arguments.count ? arguments[i + 1] : "What's on my screen?"
-            Task { [settings, perception] in
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                guard let perception else { exit(1) }
-                exit(await DryRun.run(task: task, settings: settings, perception: perception))
-            }
+        if let base = DebugOptions.value(after: "--panel-snapshot", in: arguments) {
+            Task { await self.runSnapshots(base: base) }
             return
         }
+        // Finding the binary can mean asking a login shell (seconds): do it off the main thread now.
+        locateClaudeInBackground()
 
         panel.delegate = self
         panel.setModel(settings.model)
@@ -107,8 +162,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         Task { await refreshClaudeStatus() }
 
-        // Spawn the Claude Code process now so the first instruction doesn't pay its startup cost.
-        // This sends nothing to the model and uses no tokens.
+        // Spawn the Claude Code process now so the first instruction doesn't pay its startup cost
+        // (or as soon as the background lookup finds the binary). This sends nothing to the model
+        // and uses no tokens.
         agent.prewarm()
     }
 
@@ -131,14 +187,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showPanel() {
         panel.focusInput()
         agent.prewarm()
+        session.warmUp()
+        refreshSetupHintIfStale()
     }
 
+    /// The global shortcut. Hides the panel only when it already has the keyboard; when it is on
+    /// screen but unfocused (the agent or the user clicked into another app), the user wants to type.
     private func togglePanel() {
-        if panel.isVisible {
+        if panel.isVisible && panelIsKey {
             panel.hide()
         } else {
             showPanel()
         }
+    }
+
+    /// Whether the command panel is the key window. CommandPanelController keeps its window private;
+    /// it is the app's only non-activating panel.
+    private var panelIsKey: Bool {
+        NSApp.windows.contains { $0.isKeyWindow && $0.styleMask.contains(.nonactivatingPanel) }
     }
 
     private func newConversation() {
@@ -169,13 +235,151 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshClaudeStatus() async {
+        if let preset = settings.apiPreset {
+            if let problem = settings.apiSetupProblem(keys: apiKeys) {
+                setSetupHint(problem.replacingOccurrences(of: "in Freefall Settings.",
+                                                                with: "in Freefall Settings (menu bar icon → Settings)."))
+                return
+            }
+            setSetupHint(nil)
+            if preset.isLocal { await checkLocalServer(preset) }
+            return
+        }
+        let model = settings.model
         let status = await ClaudeCLI.status(override: settings.claudePath)
+        // The lookup can take seconds; a provider picked meanwhile has its own hint.
+        guard settings.model == model else { return }
         if !status.isInstalled {
-            panel.setSetupHint("Claude Code isn't installed. Install it from claude.com/claude-code, then run claude in Terminal once to sign in.")
+            setSetupHint("Claude Code isn't installed. Install it from claude.com/claude-code, then run claude in Terminal once to sign in.")
         } else if !status.loggedIn {
-            panel.setSetupHint("Claude Code isn't signed in. Run claude in Terminal once and sign in there.")
+            setSetupHint("Claude Code isn't signed in. Run claude in Terminal once and sign in there.")
         } else {
-            panel.setSetupHint(nil)
+            setSetupHint(nil)
+        }
+    }
+
+    private func setSetupHint(_ hint: String?) {
+        showsSetupHint = hint != nil
+        panel.setSetupHint(hint)
+    }
+
+    /// While a setup hint is shown, re-checks it (at most every few seconds) when the panel opens or a task
+    /// ends, so a hint like "Ollama isn't reachable" goes away once the server runs, without waiting for a
+    /// settings change.
+    private func refreshSetupHintIfStale() {
+        guard showsSetupHint else { return }
+        let now = ContinuousClock.now
+        if let last = lastHintRefresh, last.duration(to: now) < .seconds(5) { return }
+        lastHintRefresh = now
+        Task { await refreshClaudeStatus() }
+    }
+
+    // MARK: API models
+
+    /// Configuration for the selected API model (any provider preset, with the user's base URL and
+    /// screenshot choice), or nil when a Claude Code model is selected. The key comes from the Keychain
+    /// (cached in memory).
+    private func apiModelConfig() -> HTTPModelConfig? {
+        settings.selectedAPIConfig(keys: apiKeys)
+    }
+
+    /// The HTTP backend's configuration. A new conversation (the router starting or restarting the backend)
+    /// takes the selected model. Turns of a running task keep the provider and model the conversation
+    /// started with, even if another one was picked meanwhile: AgentController switches backends only
+    /// between tasks, and the history (screenshots included) belongs to the old model. Only the key is
+    /// read again, so a replaced key still applies.
+    private func httpSessionConfig() -> HTTPModelConfig? {
+        let current = apiModelConfig()
+        let currentPresetID = settings.apiPreset?.id
+        if !session.isLaunchingAPI, agent.phase.isBusy, let launched = launchedAPI,
+           currentPresetID != launched.presetID || current?.model != launched.config.model
+            || current?.baseURL != launched.config.baseURL {
+            var pinned = launched.config
+            pinned.apiKey = apiKeys.key(for: launched.presetID)
+            return pinned
+        }
+        launchedAPI = current.flatMap { config in currentPresetID.map { ($0, config) } }
+        return current
+    }
+
+    /// A local server (Ollama, LM Studio) that isn't running gets a hint now rather than an error on the
+    /// first task. Only asks this Mac (or the user's own server); the hint is dropped if the model changed.
+    private func checkLocalServer(_ preset: ModelPreset) async {
+        guard let config = apiModelConfig() else { return }
+        let model = settings.model
+        do {
+            _ = try await HTTPModelSession.listModels(config)
+        } catch {
+            guard settings.model == model else { return }
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            setSetupHint("\(preset.title) isn't reachable: \(message)")
+        }
+    }
+
+    // MARK: Claude binary
+
+    /// The session's launch configuration. Never blocks: it uses the path override or the binary
+    /// already found. Otherwise it starts a background lookup and returns nil; the lookup pre-warms
+    /// the agent once it finds Claude Code.
+    private func claudeLaunchConfig() -> ClaudeLaunchConfig? {
+        var agentSettings = settings.agentSettings
+        guard let path = knownClaudePath(override: agentSettings.claudePath) else {
+            locateClaudeInBackground()
+            return nil
+        }
+        // An executable override makes ClaudeCLI skip auto-detection.
+        agentSettings.claudePath = path
+        return ClaudeCLI.makeLaunchConfig(settings: agentSettings)
+    }
+
+    /// The override when it names an executable file, else the detected binary (only `stat` calls).
+    private func knownClaudePath(override: String) -> String? {
+        let trimmed = override.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let path = (trimmed as NSString).expandingTildeInPath
+            if Self.isExecutableFile(path) { return path }
+        }
+        guard let detected = detectedClaudePath else { return nil }
+        if Self.isExecutableFile(detected) { return detected }
+        detectedClaudePath = nil // Moved or uninstalled: look again.
+        return nil
+    }
+
+    private static func isExecutableFile(_ path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+            && !isDirectory.boolValue
+            && FileManager.default.isExecutableFile(atPath: path)
+    }
+
+    /// Auto-detects Claude Code off the main thread (one lookup at a time), then pre-warms the agent.
+    private func locateClaudeInBackground() {
+        guard claudeLookup == nil else { return }
+        claudeLookup = Task { [weak self] in
+            let path = await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: ClaudeCLI.locate(override: ""))
+                }
+            }
+            guard let self else { return }
+            self.claudeLookup = nil
+            self.detectedClaudePath = path
+            if path != nil { self.agent.prewarm() }
+        }
+    }
+
+    /// Sends an instruction to the agent. If Claude Code is still being located (just after launch)
+    /// and is needed to start, waits for that first so the task doesn't fail with "not found".
+    private func submitToAgent(_ text: String, source: InputSource) {
+        guard settings.apiPreset == nil, let lookup = claudeLookup, !session.isRunning,
+              knownClaudePath(override: settings.claudePath) == nil
+        else {
+            agent.submit(text, source: source)
+            return
+        }
+        Task { [weak self] in
+            await lookup.value
+            self?.agent.submit(text, source: source)
         }
     }
 
@@ -188,6 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .idle:
             overlay.hideAgentCursor()
             scheduleAnnotationFadeIfNeeded()
+            refreshSetupHintIfStale()
         case .error:
             overlay.hideAgentCursor()
             Task { await refreshClaudeStatus() }
@@ -223,7 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             self.panel.setLiveTranscript(nil)
-            self.agent.submit(trimmed, source: .voice)
+            self.submitToAgent(trimmed, source: .voice)
         }
         speech.onLevel = { [weak self] level in self?.panel.setVoiceLevel(level) }
         speech.onError = { [weak self] message in
@@ -235,7 +440,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggleVoice() {
         if speech.isListening {
-            speech.stop()
+            // Send what was heard but not yet committed (the user may click off right after speaking).
+            speech.stopAndCommit()
             panel.setListening(false)
             panel.setLiveTranscript(nil)
         } else {
@@ -286,13 +492,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func observeSettings() {
         // Anything that changes how the Claude process is launched restarts it (between tasks).
+        // API models read their configuration (base URL, screenshots) at the start of every turn; a provider
+        // or model switch restarts the session so the next task uses the new backend.
         Publishers.MergeMany(
             settings.$model.map { _ in () }.eraseToAnyPublisher(),
             settings.$effort.map { _ in () }.eraseToAnyPublisher(),
             settings.$customInstructions.map { _ in () }.eraseToAnyPublisher(),
-            settings.$claudePath.map { _ in () }.eraseToAnyPublisher()
+            settings.$claudePath.map { _ in () }.eraseToAnyPublisher(),
+            settings.$providerBaseURLs.map { _ in () }.eraseToAnyPublisher(),
+            settings.$providerImageModes.map { _ in () }.eraseToAnyPublisher()
         )
-        .dropFirst(4)
+        .dropFirst(6)
         .debounce(for: .milliseconds(600), scheduler: RunLoop.main)
         .sink { [weak self] in
             guard let self else { return }
@@ -301,6 +511,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { await self.refreshClaudeStatus() }
         }
         .store(in: &cancellables)
+
+        // A saved or removed API key changes the setup hint (each request reads the key itself).
+        apiKeys.$revision
+            .dropFirst()
+            .sink { [weak self] _ in
+                guard let self else { return }
+                DispatchQueue.main.async { Task { await self.refreshClaudeStatus() } }
+            }
+            .store(in: &cancellables)
 
         settings.$hotKey
             .dropFirst()
@@ -317,6 +536,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: Debug
+
+    /// `Freefall --panel-snapshot <prefix>`: renders the command panel in a few states, then Settings and
+    /// onboarding with API providers selected, to <prefix>-<state>.png, and quits. Settings and onboarding
+    /// use a throwaway defaults domain (the user's settings are never changed) and no Keychain access.
+    private func runSnapshots(base: String) async {
+        func pause(_ seconds: Double) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+        func save(_ name: String, _ render: (URL) -> String) {
+            print(name + ": " + render(URL(fileURLWithPath: base + "-" + name + ".png")))
+        }
+        setvbuf(stdout, nil, _IOLBF, 0)
+        panel.focusInput()
+        await pause(0.4)
+        save("idle") { panel.debugSnapshot(to: $0) }
+        panel.setSetupHint("Add your OpenRouter API key in Freefall Settings (menu bar icon → Settings).")
+        panel.agentTaskStarted("open YouTube and play a video")
+        panel.agentPhaseChanged(.acting)
+        panel.agentActivity("Click #15")
+        panel.setModel("openrouter/deepseek/deepseek-v4.1-flash")
+        await pause(0.8)
+        save("details") { panel.debugSnapshot(to: $0) }
+        panel.hide()
+
+        let suite = "app.freefall.snapshot"
+        guard let defaults = UserDefaults(suiteName: suite) else { exit(1) }
+        defaults.removePersistentDomain(forName: suite)
+        let scratch = AppSettings(defaults: defaults)
+        let status: () async -> ClaudeStatus = { [settings] in await ClaudeCLI.status(override: settings.claudePath) }
+        let cases: [(name: String, model: String, onboarding: Bool)] = [
+            ("settings", "openrouter/deepseek/deepseek-v4.1-flash", false),
+            ("settings-custom", "custom-openai/", false),
+            ("settings-local", "lmstudio/", false),
+            ("settings-claude", "haiku", false),
+            ("onboarding", "kimi/kimi-k2.7-code-highspeed", true),
+        ]
+        for item in cases {
+            scratch.model = item.model
+            // The command bar's menu for this state (providers with a key in the environment are listed).
+            let menu = scratch.modelMenuSections(keys: apiKeys)
+                .map { "\($0.title) [\($0.choices.map(\.menuTitle).joined(separator: ", "))]" }
+            print("\(item.name) menu: " + menu.joined(separator: " | ") + "; pill: \(ModelChoice.named(scratch.model).name)")
+            if item.onboarding {
+                let window = OnboardingWindowController(settings: scratch, claudeStatus: status,
+                                                        permissions: permissions, hotKeyName: scratch.hotKey.displayName)
+                window.show()
+                await pause(1.2)
+                save(item.name) { window.debugSnapshot(to: $0) }
+            } else {
+                let window = SettingsWindowController(settings: scratch, claudeStatus: status, permissions: permissions,
+                                                      autosavesFrame: false)
+                window.show()
+                await pause(1.2)
+                save(item.name) { window.debugSnapshot(to: $0) }
+                window.close()
+            }
+        }
+        defaults.removePersistentDomain(forName: suite)
+        exit(0)
+    }
 
     /// `Freefall --dump-screen`: print what the model would see for the frontmost app, then quit.
     private func dumpScreenAndExit() {
@@ -335,7 +612,7 @@ extension AppDelegate: PanelDelegate {
     func panelSubmitted(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        agent.submit(trimmed, source: .typed)
+        submitToAgent(trimmed, source: .typed)
     }
 
     func panelRequestedStop() {

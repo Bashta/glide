@@ -5,9 +5,9 @@ import FreefallCore
 /// The command panel's content: a compact input row plus, only when there is something to
 /// show, hints, the live transcript, the conversation, activity and confirmation.
 struct CommandPanelView: View {
-    static let width: CGFloat = 600
-    static let rowHeight: CGFloat = 56
-    static let cornerRadius: CGFloat = 14
+    static let width: CGFloat = 640
+    static let rowHeight: CGFloat = 60
+    static let cornerRadius: CGFloat = 18
 
     @ObservedObject var model: CommandPanelModel
     let meter: CommandPanelVoiceMeter
@@ -23,30 +23,32 @@ struct CommandPanelView: View {
             }
         }
         .frame(width: Self.width)
-        .background(CommandPanelBackground(cornerRadius: Self.cornerRadius))
+        .background(
+            ZStack {
+                CommandPanelBackground(cornerRadius: Self.cornerRadius)
+                LinearGradient(colors: [Color(white: 0.11).opacity(0.82), Color(white: 0.06).opacity(0.88)],
+                               startPoint: .top, endPoint: .bottom)
+            }
+        )
         .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.1), lineWidth: 0.5)
+                .strokeBorder(
+                    LinearGradient(colors: [Color.white.opacity(0.22), Color.white.opacity(0.08)],
+                                   startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1)
         )
         .fixedSize(horizontal: false, vertical: true)
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(key: CommandPanelHeightKey.self, value: proxy.size.height)
-            }
-        )
-        .onPreferenceChange(CommandPanelHeightKey.self) { height in
+        // The window follows this height (a preference key never reached the window here).
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
             model.onContentHeightChange(height)
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.hasDetails)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // minHeight 0: until the window has grown, overflow goes below instead of the content
+        // being centered and cut off at the top.
+        .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
         .environment(\.colorScheme, .dark)
     }
-}
-
-private struct CommandPanelHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = CommandPanelView.rowHeight
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 // MARK: - Input row
@@ -56,9 +58,10 @@ private struct CommandPanelInputRow: View {
     let meter: CommandPanelVoiceMeter
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             CommandPanelStatusGlyph(phase: model.phase)
-                .frame(width: 18, height: 18)
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(Color.uiAccent.opacity(model.phase == .idle ? 0.14 : 0.2)))
             CommandPanelTextField(
                 text: $model.input,
                 placeholder: "Tell Freefall what to do…",
@@ -71,8 +74,8 @@ private struct CommandPanelInputRow: View {
                 Button { model.onStop() } label: {
                     Image(systemName: "stop.fill")
                         .font(.system(size: 10, weight: .bold))
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.white.opacity(0.12)))
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(Color.white.opacity(0.14)))
                 }
                 .buttonStyle(CommandPanelPressStyle())
                 .help("Stop (press Esc twice)")
@@ -81,7 +84,8 @@ private struct CommandPanelInputRow: View {
             CommandPanelMicButton(isListening: model.isListening, meter: meter) { model.onToggleVoice() }
             CommandPanelMenu(model: model)
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, 14)
+        .padding(.trailing, 12)
         .background(CommandPanelDragArea())
     }
 }
@@ -95,7 +99,9 @@ private struct CommandPanelStatusGlyph: View {
         Group {
             switch phase {
             case .idle:
-                Circle().fill(Color.uiAccent.opacity(0.85)).frame(width: 7, height: 7)
+                Image(systemName: "sparkle")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.uiAccent)
             case .starting, .thinking:
                 if reduceMotion {
                     Circle().fill(Color.uiAccent).frame(width: 8, height: 8)
@@ -153,12 +159,13 @@ private struct CommandPanelMicButton: View {
                     }
                     .animation(.easeOut(duration: 0.08), value: meter.level)
                 } else {
-                    Image(systemName: "mic")
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundStyle(.secondary)
+                    Circle().fill(Color.white.opacity(0.08))
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.75))
                 }
             }
-            .frame(width: 28, height: 28)
+            .frame(width: 30, height: 30)
             .contentShape(Circle())
         }
         .buttonStyle(CommandPanelPressStyle())
@@ -172,34 +179,42 @@ private struct CommandPanelMenu: View {
 
     var body: some View {
         Menu {
-            Picker("Model", selection: Binding(get: { model.modelID }, set: { model.onSelectModel($0) })) {
-                ForEach(model.modelChoices) { choice in
-                    Text(Self.title(for: choice)).tag(choice.id)
+            let selection = Binding(get: { model.modelID }, set: { model.onSelectModel($0) })
+            ForEach(model.modelSections) { section in
+                Section(section.title) {
+                    Picker(section.title, selection: selection) {
+                        ForEach(section.choices) { choice in
+                            Text(choice.menuTitle).tag(choice.id)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
                 }
             }
-            .pickerStyle(.inline)
             Divider()
             Button("New Conversation") { model.onNewConversation() }
             Button("Settings…") { model.onSettings() }
         } label: {
-            HStack(spacing: 3) {
-                Text(ModelChoice.named(model.modelID).name)
-                    .font(.system(size: 11.5, weight: .medium))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-            }
-            .foregroundStyle(.secondary)
+            // A borderless menu draws its label as plain text, so the pill is drawn around it.
+            Text(ModelChoice.named(model.modelID).name)
+                .font(.system(size: 12, weight: .medium))
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("Model and options")
-    }
-
-    /// "Fastest — Claude Haiku 5.5" (the detail's text before its own dash).
-    private static func title(for choice: ModelChoice) -> String {
-        let model = choice.detail.components(separatedBy: " — ").first ?? choice.detail
-        return model == choice.name ? choice.name : "\(choice.name) — \(model)"
+        .padding(.leading, 11)
+        .padding(.trailing, 25)
+        .frame(height: 28)
+        .background(Capsule().fill(Color.white.opacity(0.09)))
+        .overlay(alignment: .trailing) {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(Color.white.opacity(0.6))
+                .padding(.trailing, 11)
+                .allowsHitTesting(false)
+        }
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.1), lineWidth: 0.5))
+        .help(ModelChoice.named(model.modelID).detail)
     }
 }
 
@@ -234,9 +249,9 @@ private struct CommandPanelDetails: View {
                 CommandPanelConversation(messages: model.messages)
             }
             if let question = model.confirmation {
-                CommandPanelConfirmCard(question: question, onAnswer: { model.onConfirm($0) })
+                CommandPanelConfirmCard(question: question, showsKeys: model.panelIsKey, onAnswer: { model.onConfirm($0) })
             }
-            if model.activity != nil || model.latencyText != nil {
+            if !(model.activity ?? "").isEmpty || model.latencyText != nil {
                 HStack(spacing: 8) {
                     Text(model.activity ?? "")
                         .font(.system(size: 12))
@@ -260,7 +275,7 @@ private struct CommandPanelDetails: View {
         .padding(.top, 10)
         .padding(.bottom, 14)
         .overlay(alignment: .top) {
-            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.5)
+            Rectangle().fill(Color.white.opacity(0.1)).frame(height: 0.5).padding(.horizontal, 14)
         }
     }
 }
@@ -344,6 +359,8 @@ private struct CommandPanelMessageView: View {
 
 private struct CommandPanelConfirmCard: View {
     let question: String
+    /// Return / Escape only answer while the panel has keyboard focus; otherwise the keys aren't shown.
+    let showsKeys: Bool
     let onAnswer: (Bool) -> Void
 
     var body: some View {
@@ -358,11 +375,11 @@ private struct CommandPanelConfirmCard: View {
             HStack(spacing: 8) {
                 Spacer()
                 Button { onAnswer(false) } label: {
-                    CommandPanelKeyLabel(title: "Cancel", key: "esc")
+                    CommandPanelKeyLabel(title: "Cancel", key: showsKeys ? "esc" : nil)
                 }
                 .buttonStyle(CommandPanelCardButtonStyle(prominent: false))
                 Button { onAnswer(true) } label: {
-                    CommandPanelKeyLabel(title: "Continue", key: "↩")
+                    CommandPanelKeyLabel(title: "Continue", key: showsKeys ? "↩" : nil)
                 }
                 .buttonStyle(CommandPanelCardButtonStyle(prominent: true))
             }
@@ -378,12 +395,14 @@ private struct CommandPanelConfirmCard: View {
 
 private struct CommandPanelKeyLabel: View {
     let title: String
-    let key: String
+    let key: String?
 
     var body: some View {
         HStack(spacing: 6) {
             Text(title).font(.system(size: 12.5, weight: .medium))
-            Text(key).font(.system(size: 10.5, weight: .medium)).opacity(0.6)
+            if let key {
+                Text(key).font(.system(size: 10.5, weight: .medium)).opacity(0.6)
+            }
         }
     }
 }
@@ -475,15 +494,15 @@ private struct CommandPanelTextField: NSViewRepresentable {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = .systemFont(ofSize: 15)
-        field.textColor = .labelColor
+        field.font = .systemFont(ofSize: 17, weight: .regular)
+        field.textColor = .white
         field.usesSingleLineMode = true
         field.cell?.wraps = false
         field.cell?.isScrollable = true
         field.lineBreakMode = .byClipping
         field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
-            .font: NSFont.systemFont(ofSize: 15),
-            .foregroundColor: NSColor.placeholderTextColor,
+            .font: NSFont.systemFont(ofSize: 17, weight: .regular),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.42),
         ])
         field.setAccessibilityLabel("Instruction")
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)

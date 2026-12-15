@@ -1,6 +1,17 @@
+# SwiftPM and Xcode
 .build/
-build/
 .swiftpm/
 *.xcodeproj
+xcuserdata/
 DerivedData/
+
+# App bundle and icon cache from scripts/build_app.sh
+build/
+
+# Secrets: never commit API keys
+.env
+.env.*
+*.key
+
+# macOS
 .DS_Store

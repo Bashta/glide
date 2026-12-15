@@ -13,9 +13,18 @@ import os
 ///
 /// Failures (unresolvable elements, unknown keys, failed `open`) are reported to the delegate and
 /// as feedback, and the queue keeps going. A declined confirmation (explicit `confirm`, typing into
-/// a password field, or a guarded shortcut such as ⌘Q) drops the rest of the queue, and later
-/// actions are dropped too until the agent loop has read the feedback (`takeFeedback`) or called
-/// `cancelAll`, so commands the model is still streaming can't run past the user's "no".
+/// a password field, a guarded shortcut such as ⌘Q, or opening a file or non-web URL) drops the
+/// rest of the queue, and later actions are dropped too until the agent loop has read the feedback
+/// (`takeFeedback`) or called `cancelAll`, so commands the model is still streaming can't run past
+/// the user's "no".
+///
+/// Approvals are scoped: an approved `confirm` covers password checks in the next action only; a
+/// password approval covers that field only; guarded shortcuts and risky `open`s always ask with
+/// their own executor-written prompt, unless that same prompt was the last one approved.
+///
+/// Freefall's own windows are invisible to perception, so input acts as if they weren't there:
+/// the command panel gives up keyboard focus before keys are posted, and its windows let mouse
+/// events through at a pointer target (see `ActuationWindows`).
 @MainActor
 final class ActionExecutor: ActionExecuting {
     weak var delegate: ActionExecutorDelegate?
@@ -39,22 +48,38 @@ final class ActionExecutor: ActionExecuting {
     private var drainWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var pauseWaiters: [CheckedContinuation<Void, Never>] = []
     private var feedback: [String] = []
-    private var lastApprovalUptime: TimeInterval?
+    /// When an explicit `confirm` was approved; the next action that touches the UI takes it.
+    private var confirmApprovedAt: TimeInterval?
+    /// The `confirm` right before the action being performed covers its password checks.
+    private var actionIsConfirmed = false
+    /// Password fields the user approved typing into, each approval for that field only.
+    private var approvedPasswordFields: [(element: AXUIElement, uptime: TimeInterval)] = []
+    /// The last approved guarded-shortcut or `open` prompt, cleared by any other approval.
+    private var lastExactApproval: (prompt: String, uptime: TimeInterval)?
     private var isDroppingAfterDecline = false
     private var droppedAfterDeclineCount = 0
 
     private static let logger = Logger(subsystem: "app.freefall", category: "executor")
-    /// A confirmation approved this recently also covers password typing and guarded shortcuts.
+    /// How long an approval stays usable (a `confirm` for the next action, a password approval for
+    /// its field, an exact prompt for an identical repeat).
     private static let approvalWindow: TimeInterval = 15
     private static let maxFeedbackItems = 20
     private static let maxWait = 15_000
     private static let passwordPrompt = "Type into a password field?"
+    private static let unknownFieldPrompt = "Type into a field that may be a password field?"
     /// Half the side of the square drawn around a point target.
     private static let pointAnnotationRadius: CGFloat = 22
 
     private static let clickSettle: Duration = .milliseconds(35)
     private static let keySettle: Duration = .milliseconds(15)
     private static let typeSettle: Duration = .milliseconds(10)
+    /// After the command panel gives keyboard focus back, before keys are posted.
+    private static let focusSettle: Duration = .milliseconds(40)
+    /// Around a pointer action whose target was under one of Freefall's windows.
+    private static let passThroughSettle: Duration = .milliseconds(15)
+    /// Polling for focus to move after a Tab or Return, and the longest wait for it.
+    private static let focusPoll: Duration = .milliseconds(15)
+    private static let focusMoveTimeout: Duration = .milliseconds(250)
 
     init(resolver: any ElementResolving, overlay: any OverlayPresenting, settings: AppSettings,
          input: InputController = InputController(), launcher: AppLauncher = AppLauncher()) {
@@ -102,7 +127,10 @@ final class ActionExecutor: ActionExecuting {
         worker = nil
         isDroppingAfterDecline = false
         droppedAfterDeclineCount = 0
-        lastApprovalUptime = nil
+        confirmApprovedAt = nil
+        actionIsConfirmed = false
+        approvedPasswordFields.removeAll()
+        lastExactApproval = nil
         resumePauseWaiters() // a paused (now stale) worker wakes up and exits
         resumeDrainWaiters()
     }
@@ -188,6 +216,13 @@ final class ActionExecutor: ActionExecuting {
 
     private func perform(_ action: Action, generation gen: Int) async {
         let started = ContinuousClock.now
+        if action.touchesUI {
+            // An approved `confirm` covers the next action that does something, and only that one.
+            actionIsConfirmed = confirmApprovedAt.map {
+                ProcessInfo.processInfo.systemUptime - $0 < Self.approvalWindow
+            } ?? false
+            confirmApprovedAt = nil
+        }
         let outcome: String
         do {
             try await execute(action, generation: gen)
@@ -197,7 +232,9 @@ final class ActionExecutor: ActionExecuting {
             if gen == generation {
                 addFeedback(message)
                 delegate?.executorDidFail(action, error: message)
-                Self.logger.error("\(action.actuationKind, privacy: .public) failed: \(message, privacy: .public)")
+                // The message can carry an `open` target (a URL or search text): keep it out of the
+                // persisted log.
+                Self.logger.error("\(action.actuationKind, privacy: .public) failed: \(message, privacy: .private)")
             }
         } catch ExecutorError.declined(let message) {
             outcome = "declined"
@@ -222,37 +259,44 @@ final class ActionExecutor: ActionExecuting {
 
         case .move(let target):
             announce(action, "Move to \(phrase(for: target))")
-            await glide(to: try resolve(target).point)
+            let point = try resolve(target).point
+            try await withPointerPassThrough(at: [point]) {
+                await glide(to: point)
+            }
 
         case let .drag(from, to):
             announce(action, "Drag \(phrase(for: from)) to \(phrase(for: to))")
             let start = try resolve(from)
             let end = try resolve(to)
-            await glide(to: start.point)
-            try Task.checkCancellation()
-            let duration = max(0.2, settings.mouseSpeed.glideDuration * 1.5)
-            overlay.moveAgentCursor(to: end.point, duration: duration)
-            await input.drag(from: start.point, to: end.point, duration: duration)
-            await settle(Self.clickSettle)
+            try await withPointerPassThrough(at: [start.point, end.point]) {
+                await glide(to: start.point)
+                try Task.checkCancellation()
+                let duration = max(0.2, settings.mouseSpeed.glideDuration * 1.5)
+                overlay.moveAgentCursor(to: end.point, duration: duration)
+                await input.drag(from: start.point, to: end.point, duration: duration)
+                await settle(Self.clickSettle)
+            }
 
         case let .scroll(target, dx, dy):
             announce(action, Self.scrollDescription(dx: dx, dy: dy) + (target.map { " in \(phrase(for: $0))" } ?? ""))
-            var point: CGPoint?
-            if let target {
-                let resolved = try resolve(target)
-                await glide(to: resolved.point)
-                try Task.checkCancellation()
-                point = resolved.point
+            let point = try target.map { try resolve($0).point }
+            // Without a target the wheel event goes wherever the pointer is, which may be the panel
+            // the user just clicked into.
+            try await withPointerPassThrough(at: [point ?? input.mouseLocation]) {
+                if let point {
+                    await glide(to: point)
+                    try Task.checkCancellation()
+                }
+                await input.scroll(at: point, dx: dx, dy: dy)
             }
-            await input.scroll(at: point, dx: dx, dy: dy)
 
         case .type(let text):
-            let isSecure = ActuationAX.focusedElementIsSecure()
-            announce(action, isSecure ? "Type into a password field" : "Type “\(text.truncatedForDisplay(40))”")
-            if isSecure { try await requireApproval(Self.passwordPrompt, generation: gen) }
+            await prepareKeyboard()
+            let field = await ActuationAX.focusedField()
             try Task.checkCancellation()
-            await input.type(text)
-            await settle(Self.typeSettle)
+            announce(action, Self.typeDescription(Self.firstPart(of: text), into: field))
+            try await checkPasswordField(field, generation: gen)
+            try await typeGuarded(text, firstField: field, action: action, generation: gen)
 
         case let .set(target, text):
             try await set(target, to: text, action: action, generation: gen)
@@ -264,17 +308,36 @@ final class ActionExecutor: ActionExecuting {
                 throw ExecutorError.failed("unknown key " + unknown.map { "\"\($0)\"" }.joined(separator: ", "))
             }
             if let prompt = Self.guardedShortcutPrompt(for: combos) {
-                try await requireApproval(prompt, generation: gen)
+                try await requireExactApproval(prompt, generation: gen)
             }
+            await prepareKeyboard()
             try Task.checkCancellation()
             await input.press(combos)
             await settle(Self.keySettle)
 
         case .open(let target):
             announce(action, "Open \(target.truncatedForDisplay(48))")
+            if let url = AppLauncher.webURL(for: target), let browser = AppLauncher.frontmostBrowserWithWindow() {
+                // Same tab, like typing in the address bar: "open YouTube" then "play a video"
+                // must not leave the user with two YouTube tabs.
+                await prepareKeyboard()
+                try Task.checkCancellation()
+                await input.press([KeyCombo(modifiers: [.command], key: "l")])
+                await settle(Self.keySettle)
+                try Task.checkCancellation()
+                await input.type(url.absoluteString)
+                await input.press([KeyCombo(key: "return")])
+                await settle(Self.keySettle)
+                addFeedback("opened \(url.absoluteString.truncatedForDisplay(80)) in the current \(browser) tab")
+                break
+            }
             let result: String
             do {
-                result = try await launcher.open(target)
+                result = try await launcher.open(target) { prompt in
+                    try await requireExactApproval(prompt, generation: gen)
+                }
+            } catch let error as ExecutorError {
+                throw error // the user declined
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -302,6 +365,8 @@ final class ActionExecutor: ActionExecuting {
         case .confirm(let message):
             announce(action, action.shortDescription)
             try await askUser(message, generation: gen)
+            confirmApprovedAt = ProcessInfo.processInfo.systemUptime
+            lastExactApproval = nil
 
         case .look, .done:
             return // handled by the agent loop
@@ -315,25 +380,27 @@ final class ActionExecutor: ActionExecuting {
     // MARK: - Pointer actions
 
     private func click(_ target: ResolvedTarget, button: MouseButton, count: Int, modifiers: [KeyModifier]) async throws {
-        await glide(to: target.point)
-        try Task.checkCancellation()
-
-        // Menu items respond reliably to AXPress (no hover/timing issues); fall back to clicking.
-        if button == .left, count == 1, modifiers.isEmpty,
-           let element = target.element, let axElement = element.axElement,
-           element.info.isMenuBarItem || element.info.role == "AXMenuItem" || element.info.role == "AXMenuBarItem" {
-            let outcome = await ActuationAX.press(axElement)
+        try await withPointerPassThrough(at: [target.point]) {
+            await glide(to: target.point)
             try Task.checkCancellation()
-            if outcome == .performed {
-                overlay.showClickRipple(at: target.point)
-                await settle(Self.clickSettle)
-                return
-            }
-        }
 
-        await input.click(at: target.point, button: button, count: count, modifiers: modifiers)
-        overlay.showClickRipple(at: target.point)
-        await settle(Self.clickSettle)
+            // Menu items respond reliably to AXPress (no hover/timing issues); fall back to clicking.
+            if button == .left, count == 1, modifiers.isEmpty,
+               let element = target.element, let axElement = element.axElement,
+               element.info.isMenuBarItem || element.info.role == "AXMenuItem" || element.info.role == "AXMenuBarItem" {
+                let outcome = await ActuationAX.press(axElement)
+                try Task.checkCancellation()
+                if outcome == .performed {
+                    overlay.showClickRipple(at: target.point)
+                    await settle(Self.clickSettle)
+                    return
+                }
+            }
+
+            await input.click(at: target.point, button: button, count: count, modifiers: modifiers)
+            overlay.showClickRipple(at: target.point)
+            await settle(Self.clickSettle)
+        }
     }
 
     /// Focuses the target with a click, selects all, then types the text (or deletes when empty).
@@ -341,21 +408,28 @@ final class ActionExecutor: ActionExecuting {
         let knownSecure = elementInfo(for: target)?.isSecure ?? false
         announce(action, knownSecure
                  ? "Fill password field \(phrase(for: target))"
-                 : "Set \(phrase(for: target)) to “\(text.truncatedForDisplay(32))”")
+                 : "Set \(phrase(for: target)) to “\(Self.firstPart(of: text).truncatedForDisplay(32))”")
         let resolved = try resolve(target)
-        if knownSecure { try await requireApproval(Self.passwordPrompt, generation: gen) }
-
-        await glide(to: resolved.point)
-        try Task.checkCancellation()
-        await input.click(at: resolved.point, button: .left, count: 1, modifiers: [])
-        overlay.showClickRipple(at: resolved.point)
-        await settle(Self.clickSettle)
-        try Task.checkCancellation()
-
-        // The element list may not have flagged it (e.g. a coordinate target): check what got focus.
-        if !knownSecure, ActuationAX.focusedElementIsSecure() {
-            try await requireApproval(Self.passwordPrompt, generation: gen)
+        if knownSecure {
+            let field = ActuationAX.FocusedField(element: resolved.element?.axElement, role: nil, security: .secure)
+            try await checkPasswordField(field, generation: gen)
         }
+
+        try await withPointerPassThrough(at: [resolved.point]) {
+            await glide(to: resolved.point)
+            try Task.checkCancellation()
+            await input.click(at: resolved.point, button: .left, count: 1, modifiers: [])
+            overlay.showClickRipple(at: resolved.point)
+            await settle(Self.clickSettle)
+        }
+        try Task.checkCancellation()
+
+        await prepareKeyboard()
+        let field = await ActuationAX.focusedField()
+        try Task.checkCancellation()
+        // The element list may not have flagged it (e.g. a coordinate target): check what got focus.
+        if !knownSecure { try await checkPasswordField(field, generation: gen) }
+        await prepareKeyboard() // a question takes the keyboard
         try Task.checkCancellation()
 
         await input.press([KeyCombo(modifiers: [.command], key: "a")])
@@ -365,9 +439,21 @@ final class ActionExecutor: ActionExecuting {
             await input.press([KeyCombo(key: "delete")])
             await settle(Self.keySettle)
         } else {
-            await input.type(text)
-            await settle(Self.typeSettle)
+            try await typeGuarded(text, firstField: field, action: action, generation: gen)
         }
+    }
+
+    /// Runs a pointer action while Freefall's own windows at `points` let mouse events through.
+    /// Perception never shows those windows (the command panel at the top center of the screen),
+    /// so the model aims at what is under them; without this the click, scroll or hover would land
+    /// on the panel, and a click would also give it keyboard focus.
+    private func withPointerPassThrough(at points: [CGPoint], _ body: () async throws -> Void) async throws {
+        let windows = ActuationWindows.letMouseThrough(at: points)
+        guard !windows.isEmpty else { return try await body() }
+        defer { ActuationWindows.restoreMouse(windows) }
+        await settle(Self.passThroughSettle) // let the window server apply it before the first event
+        try await body()
+        await settle(Self.passThroughSettle) // route the last events before the panel takes the mouse back
     }
 
     /// Glides the real pointer and the overlay's cursor badge together.
@@ -390,6 +476,88 @@ final class ActionExecutor: ActionExecuting {
     /// Short sleep so the target app can keep up; cancellation is noticed by the next check.
     private func settle(_ duration: Duration) async {
         try? await Task.sleep(for: duration)
+    }
+
+    // MARK: - Keyboard actions
+
+    /// The command panel keeps keyboard focus after the user types an instruction or answers a
+    /// question; hand it back to the app being controlled before posting keys.
+    private func prepareKeyboard() async {
+        if ActuationWindows.resignKeyFocus() { await settle(Self.focusSettle) }
+    }
+
+    /// Types `text` in parts that end after a run of Tabs or Returns, because those keys can move
+    /// focus (from a user name to a password field, say). The caller has checked `firstField`, where
+    /// the first part goes; before each later part the new focus is announced and checked the same
+    /// way, so `type "name\tpassword"` can't skip the password question.
+    private func typeGuarded(_ text: String, firstField: ActuationAX.FocusedField, action: Action,
+                             generation gen: Int) async throws {
+        let parts = input.willPaste(text) ? [text] : Self.focusParts(of: text)
+        var field = firstField
+        for (index, part) in parts.enumerated() {
+            if index > 0 {
+                field = await focusedField(after: parts[index - 1], previous: field)
+                try Task.checkCancellation()
+                announce(action, Self.typeDescription(part, into: field))
+                try await checkPasswordField(field, generation: gen)
+            }
+            await prepareKeyboard()
+            try Task.checkCancellation()
+            await input.type(part)
+        }
+        await settle(Self.typeSettle)
+    }
+
+    /// The focus after typing `part`, which ended with Tabs or Returns. When the keys probably
+    /// moved focus (a Tab, or Return in a single-line field, as in a two-step sign-in), polls until
+    /// it changes, because apps (web views especially) update their accessibility focus a frame or
+    /// more later. Multi-line text areas keep focus, so they get a single quick read.
+    private func focusedField(after part: String, previous: ActuationAX.FocusedField) async -> ActuationAX.FocusedField {
+        let role = previous.role
+        let mayMoveFocus = role != kAXTextAreaRole
+            && (part.contains("\t") || role == kAXTextFieldRole || role == kAXComboBoxRole)
+        guard mayMoveFocus else { return await ActuationAX.focusedField() }
+        let deadline = ContinuousClock.now + Self.focusMoveTimeout
+        var field: ActuationAX.FocusedField
+        repeat {
+            await settle(Self.focusPoll)
+            field = await ActuationAX.focusedField()
+        } while field.isSameElement(as: previous) && ContinuousClock.now < deadline && !Task.isCancelled
+        return field
+    }
+
+    /// Splits text after each run of Tabs and Returns: `"user\tpass\n"` → `["user\t", "pass\n"]`.
+    private static func focusParts(of text: String) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        var endsWithKey = false
+        for character in text {
+            let isKey = character == "\t" || character == "\n" || character == "\r" || character == "\r\n"
+            if !isKey, endsWithKey {
+                parts.append(current)
+                current = ""
+            }
+            current.append(character)
+            endsWithKey = isKey
+        }
+        if !current.isEmpty { parts.append(current) }
+        return parts
+    }
+
+    /// The text up to the first Tab or Return run, for descriptions: later parts may go into a
+    /// password field and are described when they are typed.
+    private static func firstPart(of text: String) -> String {
+        focusParts(of: text).first ?? text
+    }
+
+    /// The activity line for typing `text` into `field`; text bound for a field that is (or may
+    /// be) a password field is never shown.
+    private static func typeDescription(_ text: String, into field: ActuationAX.FocusedField) -> String {
+        switch field.security {
+        case .secure: return "Type into a password field"
+        case .unknown: return "Type into the focused field"
+        case .notSecure: return "Type “\(text.truncatedForDisplay(40))”"
+        }
     }
 
     // MARK: - Targets
@@ -543,22 +711,54 @@ final class ActionExecutor: ActionExecuting {
 
     // MARK: - Confirmation
 
-    /// Asks the user unless a confirmation was approved within the last 15 s.
-    private func requireApproval(_ message: String, generation gen: Int) async throws {
-        if let last = lastApprovalUptime,
-           ProcessInfo.processInfo.systemUptime - last < Self.approvalWindow {
+    /// Asks before typing into a password field, or into a field whose kind couldn't be read,
+    /// unless the `confirm` right before this action covers it or the user already approved that
+    /// very field. Approving a password field covers that field only.
+    private func checkPasswordField(_ field: ActuationAX.FocusedField, generation gen: Int) async throws {
+        let prompt: String
+        switch field.security {
+        case .notSecure:
             return
+        case .secure:
+            if actionIsConfirmed || isApprovedPasswordField(field.element) { return }
+            prompt = Self.passwordPrompt
+        case .unknown:
+            if actionIsConfirmed { return }
+            prompt = Self.unknownFieldPrompt
         }
-        try await askUser(message, generation: gen)
+        try await askUser(prompt, generation: gen)
+        lastExactApproval = nil
+        if field.security == .secure, let element = field.element {
+            approvedPasswordFields.append((element: element, uptime: ProcessInfo.processInfo.systemUptime))
+        }
     }
 
-    /// Asks the user; records the approval time or throws `.declined`. Throws `CancellationError`
-    /// if the queue was cancelled while the question was up.
+    /// Whether the user approved typing into this password field within the approval window.
+    private func isApprovedPasswordField(_ element: AXUIElement?) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        approvedPasswordFields.removeAll { now - $0.uptime >= Self.approvalWindow }
+        guard let element else { return false }
+        return approvedPasswordFields.contains { CFEqual($0.element, element) }
+    }
+
+    /// Asks with an executor-written prompt naming the exact step (a guarded shortcut, or an
+    /// `open` that could run something). Only the same prompt approved just before, with no other
+    /// approval in between, skips the question; a model-written `confirm` never does.
+    private func requireExactApproval(_ prompt: String, generation gen: Int) async throws {
+        if let last = lastExactApproval, last.prompt == prompt,
+           ProcessInfo.processInfo.systemUptime - last.uptime < Self.approvalWindow {
+            return
+        }
+        try await askUser(prompt, generation: gen)
+        lastExactApproval = (prompt: prompt, uptime: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Asks the user; throws `.declined` on "no", or `CancellationError` if the queue was
+    /// cancelled while the question was up. Callers record what the approval covers.
     private func askUser(_ message: String, generation gen: Int) async throws {
         let approved = await delegate?.executorNeedsConfirmation(message) ?? false
         guard gen == generation, !Task.isCancelled else { throw CancellationError() }
         guard approved else { throw ExecutorError.declined(message) }
-        lastApprovalUptime = ProcessInfo.processInfo.systemUptime
     }
 
     private struct GuardedShortcut {

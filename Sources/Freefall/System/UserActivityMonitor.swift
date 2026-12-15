@@ -5,8 +5,11 @@ import AppKit
 ///
 /// Uses an `NSEvent` global monitor (input aimed at other apps) plus a local `.keyDown`
 /// monitor (Freefall's own windows, used only for Escape counting). Events Freefall posts
-/// itself are recognized by `SyntheticInput.eventTag`, or as a fallback by arriving within
-/// 50 ms of `SyntheticInput.lastPostUptime`, and never count as user input.
+/// itself are recognized by `SyntheticInput.eventTag` (or, as a backup, by carrying
+/// Freefall's process id as their source) and never count as user input. There is
+/// deliberately no timing heuristic: the agent posts events every few milliseconds while it
+/// works, so any "arrived just after a post" window would swallow the user's real Escape
+/// presses and takeover input exactly when they matter.
 ///
 /// - Important: Global *key* monitoring needs Accessibility permission. Without it the
 ///   global monitor still reports mouse events but key presses silently never arrive, so
@@ -32,10 +35,11 @@ final class UserActivityMonitor: UserActivityMonitoring {
         /// Quiet time after a takeover before `onUserIdle`.
         static let idleDelay: TimeInterval = 1.2
         static let doubleEscapeWindow: TimeInterval = 1.0
-        /// Events this soon after Freefall posted input are treated as its own.
-        static let syntheticEchoWindow: TimeInterval = 0.05
         static let escapeKeyCode: UInt16 = 53
     }
+
+    /// Source process id the window server stamps on events Freefall posts (hardware events carry 0).
+    private static let ownProcessID = Int64(getpid())
 
     private static let globalEvents: NSEvent.EventTypeMask = [
         .mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown,
@@ -166,15 +170,11 @@ final class UserActivityMonitor: UserActivityMonitoring {
         movement = 0
     }
 
+    /// True only for events Freefall itself posted. Identification is by the event's own
+    /// fields, never by timing, so real input that arrives mid-batch is always seen.
     private func isSynthetic(_ event: NSEvent) -> Bool {
-        if let cgEvent = event.cgEvent,
-           cgEvent.getIntegerValueField(.eventSourceUserData) == SyntheticInput.eventTag {
-            return true
-        }
-        let lastPost = SyntheticInput.lastPostUptime
-        guard lastPost > 0 else { return false }
-        let window = 0..<Tuning.syntheticEchoWindow
-        return window.contains(event.timestamp - lastPost)
-            || window.contains(ProcessInfo.processInfo.systemUptime - lastPost)
+        guard let cgEvent = event.cgEvent else { return false }
+        return cgEvent.getIntegerValueField(.eventSourceUserData) == SyntheticInput.eventTag
+            || cgEvent.getIntegerValueField(.eventSourceUnixProcessID) == Self.ownProcessID
     }
 }

@@ -19,6 +19,11 @@ struct PerceptionAXNode {
     var focused: Bool
     var selected: Bool
     var children: [AXUIElement]
+    /// Read with the light batch (`PerceptionAX.lightNodeAttributeNames`): `value` and `children`
+    /// were not fetched; read them with `PerceptionAX.readValue` / `copyElements(_:attribute:maxCount:)`.
+    var isPartial = false
+    /// `AXNumberOfCharacters`, read by the light batch only (nil when unsupported).
+    var characterCount: Int?
 
     /// The frame, if it has a clickable area.
     var usableFrame: CGRect? {
@@ -42,6 +47,22 @@ enum PerceptionAX {
     enum NodeSlot: Int {
         case role, subrole, title, detail, value, placeholder, help, position, size, enabled, focused, selected, children
     }
+
+    /// For elements that may hold a whole document (a terminal's scrollback, an editor's text area)
+    /// or thousands of rows (big tables and outlines): the node batch without `AXValue` and
+    /// `AXChildren`, which the caller then reads with a size limit. `AXNumberOfCharacters` takes the
+    /// value's slot and there is no children slot; otherwise the order matches `NodeSlot`.
+    static let lightNodeAttributeNames = [
+        "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXNumberOfCharacters", "AXPlaceholderValue", "AXHelp",
+        "AXPosition", "AXSize", "AXEnabled", "AXFocused", "AXSelected",
+    ]
+
+    /// Values are shown capped at this many UTF-16 units.
+    static let valueLimit = 200
+    /// Longer text values are read by range (`AXStringForRange`) instead of whole.
+    private static let wholeValueMaxCharacters = 2_000
+    /// Without range support, a value up to this long is still copied whole; a longer one is skipped.
+    private static let unrangedValueMaxCharacters = 50_000
 
     /// A cheaper batch used to find a label for an unlabeled button or link among its children.
     static let labelAttributeNames = ["AXRole", "AXTitle", "AXDescription", "AXValue", "AXChildren"]
@@ -115,6 +136,11 @@ enum PerceptionAX {
         interactiveRoles.contains(role) || subrole.map(interactiveSubroles.contains) == true
     }
 
+    /// Password fields: their value is never read or shown.
+    static func isSecure(role: String, subrole: String?) -> Bool {
+        role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    }
+
     /// For big tables and lists, an attribute listing only the on-screen children.
     static func visibleChildrenAttribute(for role: String) -> String? {
         switch role {
@@ -153,8 +179,10 @@ enum PerceptionAX {
         return (values, .success)
     }
 
-    /// Reads and decodes the standard node batch.
-    static func readNode(_ element: AXUIElement, attributes: CFArray) -> (node: PerceptionAXNode?, error: AXError) {
+    /// Reads and decodes a node batch: `nodeAttributeNames`, or with `light`, `lightNodeAttributeNames`
+    /// (the node then comes back with `isPartial` set and no value or children).
+    static func readNode(_ element: AXUIElement, attributes: CFArray,
+                         light: Bool = false) -> (node: PerceptionAXNode?, error: AXError) {
         let (values, error) = copyValues(element, attributes)
         guard error == .success else { return (nil, error) }
         func slot(_ slot: NodeSlot) -> CFTypeRef? {
@@ -162,7 +190,7 @@ enum PerceptionAX {
         }
         let role = string(slot(.role), limit: 64) ?? "AXUnknown"
         let subrole = string(slot(.subrole), limit: 64)
-        let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
+        let secure = isSecure(role: role, subrole: subrole)
         var frame: CGRect?
         if let origin = point(slot(.position)), let size = size(slot(.size)) {
             frame = CGRect(origin: origin, size: size)
@@ -174,16 +202,40 @@ enum PerceptionAX {
             detail: string(slot(.detail)),
             placeholder: string(slot(.placeholder)),
             help: string(slot(.help)),
-            // The batch necessarily fetches AXValue before the role is known; a secure field's
-            // value is dropped here without ever being decoded.
-            value: isSecure ? nil : valueText(slot(.value), limit: 200),
+            // The full batch fetches AXValue before the role is known; a secure field's value is
+            // dropped here without ever being decoded. The light batch has AXNumberOfCharacters here.
+            value: light || secure ? nil : valueText(slot(.value), limit: valueLimit),
             frame: frame,
             enabled: bool(slot(.enabled)) ?? true,
             focused: bool(slot(.focused)) ?? false,
             selected: bool(slot(.selected)) ?? false,
-            children: elements(slot(.children))
+            children: light ? [] : elements(slot(.children)),
+            isPartial: light,
+            characterCount: light ? int(slot(.value)) : nil
         )
         return (node, .success)
+    }
+
+    /// The value of a node from the light batch, as `valueText` shows it. Long text is read by
+    /// range, so a terminal's scrollback or a whole document is never built and copied over IPC
+    /// just to show its first line.
+    static func readValue(_ element: AXUIElement, characterCount: Int?, limit: Int) -> (value: String?, error: AXError) {
+        if let count = characterCount, count > wholeValueMaxCharacters {
+            // A little past the limit, so the cut can still land on a character boundary.
+            var range = CFRange(location: 0, length: min(count, limit + 16))
+            if let parameter = AXValueCreate(.cfRange, &range) {
+                var text: CFTypeRef?
+                let error = AXUIElementCopyParameterizedAttributeValue(element, "AXStringForRange" as CFString,
+                                                                       parameter, &text)
+                if error == .success { return (string(text, limit: limit), .success) }
+                if error == .cannotComplete { return (nil, error) }
+            }
+            // No range support: copy the whole value only while that is still cheap.
+            guard count <= unrangedValueMaxCharacters else { return (nil, .success) }
+        }
+        var value: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, "AXValue" as CFString, &value)
+        return (error == .success ? valueText(value, limit: limit) : nil, error)
     }
 
     /// An attribute whose value is an element array (nil/empty on any failure).
@@ -191,6 +243,25 @@ enum PerceptionAX {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return [] }
         return elements(value)
+    }
+
+    /// At most the first `maxCount` elements of an element-array attribute, so a container with
+    /// thousands of children doesn't send them all over IPC.
+    static func copyElements(_ element: AXUIElement, attribute: String,
+                             maxCount: Int) -> (elements: [AXUIElement], error: AXError) {
+        var array: CFArray?
+        let error = AXUIElementCopyAttributeValues(element, attribute as CFString, 0, maxCount, &array)
+        switch error {
+        case .success:
+            return (elements(array), .success)
+        case .cannotComplete, .attributeUnsupported, .noValue:
+            return ([], error)
+        default:
+            // An empty array is "out of range" for a ranged read, and some apps refuse ranged reads.
+            var value: CFTypeRef?
+            let plain = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+            return (plain == .success ? elements(value) : [], plain)
+        }
     }
 
     // MARK: - Decoding
@@ -227,6 +298,11 @@ enum PerceptionAX {
         if type == booleanTypeID { return CFBooleanGetValue(unsafeBitCast(value, to: CFBoolean.self)) }
         if type == numberTypeID { return unsafeBitCast(value, to: NSNumber.self).boolValue }
         return nil
+    }
+
+    static func int(_ value: CFTypeRef?) -> Int? {
+        guard let value, CFGetTypeID(value) == numberTypeID else { return nil }
+        return unsafeBitCast(value, to: NSNumber.self).intValue
     }
 
     static func point(_ value: CFTypeRef?) -> CGPoint? {

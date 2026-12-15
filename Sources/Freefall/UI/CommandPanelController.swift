@@ -26,10 +26,17 @@ final class CommandPanelController: PanelPresenting {
     private var confirmContinuation: CheckedContinuation<Bool, Never>?
     private var confirmToken: UUID?
     private var wasKeyBeforeConfirm = false
+    private var confirmShownUptime: TimeInterval = 0
     private var lastEscapeUptime: TimeInterval = 0
+    /// Ends the click-through that lets the agent's clicks reach the app under the panel.
+    private var clickThroughTask: Task<Void, Never>?
 
     private static let topInset: CGFloat = 10
     private static let doubleEscapeInterval: TimeInterval = 1
+    /// A Return this soon after the confirm card appears was already on its way: it doesn't approve.
+    private static let confirmReturnDelay: TimeInterval = 0.4
+    /// How long the panel stays click-through after the agent's pointer arrives under it.
+    private static let clickThroughSlack: TimeInterval = 0.6
 
     init(settings: AppSettings) {
         model = CommandPanelModel(modelID: settings.model)
@@ -46,11 +53,47 @@ final class CommandPanelController: PanelPresenting {
             .sink { [weak self] id in self?.model.modelID = id }
             .store(in: &subscriptions)
 
+        // The model menu lists the providers that are usable: rebuild it when the model, a key or a
+        // base URL changes. @Published fires before the value is stored, so read it on the next tick.
+        model.modelSections = settings.modelMenuSections(keys: APIKeyStore.shared)
+        Publishers.MergeMany(
+            settings.$model.map { _ in () }.eraseToAnyPublisher(),
+            settings.$providerBaseURLs.map { _ in () }.eraseToAnyPublisher(),
+            APIKeyStore.shared.$revision.map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self, weak settings] in
+            guard let self, let settings else { return }
+            let sections = settings.modelMenuSections(keys: APIKeyStore.shared)
+            if self.model.modelSections != sections { self.model.modelSections = sections }
+        }
+        .store(in: &subscriptions)
+
         NotificationCenter.default.publisher(for: NSWindow.didMoveNotification, object: panel)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.panelDidMove() }
             }
             .store(in: &subscriptions)
+
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.publisher(for: name, object: panel)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.model.panelIsKey != self.panel.isKeyWindow else { return }
+                        self.model.panelIsKey = self.panel.isKeyWindow
+                    }
+                }
+                .store(in: &subscriptions)
+        }
+
+        NotificationCenter.default.publisher(for: UIAgentPointer.willMoveNotification)
+            .sink { [weak self] note in
+                guard let move = UIAgentPointer.move(from: note) else { return }
+                MainActor.assumeIsolated { self?.agentPointerWillMove(to: move.point, duration: move.duration) }
+            }
+            .store(in: &subscriptions)
+
+        UIActivation.startTracking()
     }
 
     private func configurePanel() {
@@ -67,7 +110,7 @@ final class CommandPanelController: PanelPresenting {
         panel.worksWhenModal = true
         panel.appearance = NSAppearance(named: .darkAqua)
 
-        let host = NSHostingView(rootView: CommandPanelView(model: model, meter: meter))
+        let host = CommandPanelHostingView(rootView: CommandPanelView(model: model, meter: meter))
         host.sizingOptions = []
         host.autoresizingMask = [.width, .height]
         host.frame = NSRect(x: 0, y: 0, width: CommandPanelView.width, height: CommandPanelView.rowHeight)
@@ -112,34 +155,51 @@ final class CommandPanelController: PanelPresenting {
     }
 
     func hide() {
-        resolveConfirmation(false)
+        resolveConfirmation(false, restoreFocus: false)
         guard panel.isVisible else { return }
         panel.orderOut(nil)
     }
 
+    /// Hides the panel if it has keyboard focus; otherwise shows it (if needed) and focuses it.
     func toggle() {
-        if panel.isVisible { hide() } else { focusInput() }
+        if panel.isVisible && panel.isKeyWindow { hide() } else { focusInput() }
     }
 
     func focusInput() {
         show()
         // makeKeyAndOrderFront on a non-activating panel takes keyboard focus without activating Freefall.
         panel.makeKeyAndOrderFront(nil)
-        guard let field = model.textField else { return }
+        // The SwiftUI text field is created on first layout; force it, and retry once if still absent.
+        panel.contentView?.layoutSubtreeIfNeeded()
+        if !focusField() {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { _ = self?.focusField() }
+            }
+        }
+    }
+
+    /// Puts the caret at the end of the text field. Returns false if the field doesn't exist yet.
+    @discardableResult
+    private func focusField() -> Bool {
+        guard let field = model.textField, panel.isVisible else { return false }
         if panel.firstResponder !== field.currentEditor() {
             panel.makeFirstResponder(field)
         }
         if let editor = field.currentEditor() {
             editor.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
         }
+        return true
     }
 
-    /// Gives keyboard focus back to the frontmost app without hiding the panel (e.g. before the
-    /// agent types into another app). No-op if the panel isn't key.
+    /// Gives keyboard focus back to the frontmost app without hiding the panel, before the agent
+    /// acts there: synthetic keystrokes go to whichever window is key. Also hands activation back
+    /// if Freefall itself is active (after Settings, onboarding or launch).
     func resignKeyFocus() {
-        guard panel.isKeyWindow, panel.isVisible else { return }
-        panel.orderOut(nil)
-        panel.orderFrontRegardless()
+        if panel.isKeyWindow, panel.isVisible {
+            panel.orderOut(nil)
+            panel.orderFrontRegardless()
+        }
+        UIActivation.yieldToPreviousApp()
     }
 
     func setListening(_ listening: Bool) {
@@ -169,8 +229,8 @@ final class CommandPanelController: PanelPresenting {
     // MARK: - AgentUI
 
     func agentPhaseChanged(_ phase: AgentPhase) {
-        model.phase = phase
-        if !phase.isBusy { model.activity = nil }
+        if model.phase != phase { model.phase = phase }
+        if !phase.isBusy && model.activity != nil { model.activity = nil }
     }
 
     func agentActivity(_ text: String?) {
@@ -186,13 +246,18 @@ final class CommandPanelController: PanelPresenting {
     }
 
     func agentConfirm(_ question: String) async -> Bool {
-        // A newer confirmation supersedes (declines) any pending one.
-        resolveConfirmation(false)
+        // A newer confirmation supersedes (declines) any pending one and inherits its focus state.
+        let wasKey = confirmContinuation != nil ? wasKeyBeforeConfirm : (panel.isVisible && panel.isKeyWindow)
+        resolveConfirmation(false, restoreFocus: false)
         let token = UUID()
         confirmToken = token
-        wasKeyBeforeConfirm = panel.isVisible && panel.isKeyWindow
+        wasKeyBeforeConfirm = wasKey
+        confirmShownUptime = ProcessInfo.processInfo.systemUptime
         model.confirmation = question
-        focusInput()
+        // Never grab the keyboard to ask: keys the user meant for another app (a Return included)
+        // would land on the card. It is answered with a click, or Return / Escape once the user
+        // has focused the panel themselves.
+        if wasKey { focusInput() } else { show() }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 confirmContinuation = continuation
@@ -213,19 +278,38 @@ final class CommandPanelController: PanelPresenting {
         model.resetConversation(instruction: instruction)
         model.activity = nil
         model.metrics = nil
+        // Typed or spoken, the task acts in the user's app: the keyboard must not stay in the panel.
+        resignKeyFocus()
     }
 
     // MARK: - Keys
 
     private func handleReturn() {
+        let text = model.input.trimmingCharacters(in: .whitespacesAndNewlines)
         if confirmContinuation != nil {
+            guard text.isEmpty else {
+                // Typed words answer the card as a steer, never as a yes: decline it, then send them.
+                model.input = ""
+                resolveConfirmation(false, restoreFocus: false)
+                delegate?.panelSubmitted(text)
+                resignKeyFocus()
+                return
+            }
+            // Only an empty field approves (whitespace is just cleared), and not with a Return
+            // that was already on its way when the card appeared.
+            guard model.input.isEmpty else {
+                model.input = ""
+                return
+            }
+            guard ProcessInfo.processInfo.systemUptime - confirmShownUptime >= Self.confirmReturnDelay else { return }
             resolveConfirmation(true)
             return
         }
-        let text = model.input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         model.input = ""
         delegate?.panelSubmitted(text)
+        // The agent acts in the user's app next (a steer included): hand the keyboard back.
+        resignKeyFocus()
     }
 
     /// Escape declines a pending confirmation, otherwise clears the field; two presses within
@@ -250,13 +334,44 @@ final class CommandPanelController: PanelPresenting {
         }
     }
 
-    private func resolveConfirmation(_ approved: Bool) {
+    /// Resumes the pending `agentConfirm`. With `restoreFocus`, hands the keyboard back to the
+    /// frontmost app after an approval (the agent acts there next), or after a decline if the
+    /// panel only became key to answer.
+    private func resolveConfirmation(_ approved: Bool, restoreFocus: Bool = true) {
         guard let continuation = confirmContinuation else { return }
         confirmContinuation = nil
         confirmToken = nil
         model.confirmation = nil
         continuation.resume(returning: approved)
-        if !wasKeyBeforeConfirm { resignKeyFocus() }
+        if restoreFocus && (approved || !wasKeyBeforeConfirm) { resignKeyFocus() }
+    }
+
+    // MARK: - Agent pointer
+
+    /// The agent's pointer is heading for `point` (Quartz). Screenshots and the element list leave
+    /// the panel out, so a target under it is fair game: let clicks fall through to the app below
+    /// until shortly after the pointer gets there.
+    private func agentPointerWillMove(to point: CGPoint, duration: TimeInterval) {
+        guard panel.isVisible,
+              ScreenGeometry.quartzRect(fromCocoa: panel.frame).insetBy(dx: -4, dy: -4).contains(point) else { return }
+        panel.ignoresMouseEvents = true
+        clickThroughTask?.cancel()
+        let hold = max(0, duration) + Self.clickThroughSlack
+        clickThroughTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(hold)) } catch { return }
+            guard let self else { return }
+            self.clickThroughTask = nil
+            self.panel.ignoresMouseEvents = false
+        }
+    }
+
+    /// Debug (`--panel-snapshot`): renders the panel's content to a PNG and describes its geometry.
+    func debugSnapshot(to url: URL) -> String {
+        guard let view = panel.contentView,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return "no content view" }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        return "window \(panel.frame) contentHeight \(contentHeight) view \(view.bounds)"
     }
 
     // MARK: - Geometry
@@ -314,6 +429,12 @@ final class CommandPanelController: PanelPresenting {
     }
 }
 
+/// Buttons (Stop, Continue, Cancel…) act on the first click even while the panel isn't key,
+/// which is most of the time while the agent works.
+private final class CommandPanelHostingView: NSHostingView<CommandPanelView> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 /// Borderless, non-activating, key-capable panel.
 private final class CommandPanelWindow: NSPanel {
     var onEscape: (() -> Void)?
@@ -321,6 +442,13 @@ private final class CommandPanelWindow: NSPanel {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// The agent's own keystrokes and clicks never reach the panel (they could otherwise type an
+    /// instruction into it, submit it as a steer, stop the task or answer a confirmation).
+    override func sendEvent(_ event: NSEvent) {
+        if UISyntheticInputFilter.isSynthetic(event) { return }
+        super.sendEvent(event)
+    }
 
     /// Escape when the text field isn't first responder (NSPanel would otherwise close).
     override func cancelOperation(_ sender: Any?) {
@@ -337,6 +465,7 @@ private final class CommandPanelWindow: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if UISyntheticInputFilter.isSynthetic(event) { return true }
         if super.performKeyEquivalent(with: event) { return true }
         return UIEditingShortcuts.perform(event)
     }

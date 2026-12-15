@@ -1,34 +1,57 @@
 import AppKit
 import FreefallCore
 
-/// `Freefall --bench [haiku,sonnet,opus]`: measures real model latency with the exact CLI
-/// setup Freefall uses, on a canned screen. Prints a small table and exits.
+/// `Freefall --bench [haiku,sonnet,opus,<preset>/<model>,…] [--base-url <url>]`: measures real model
+/// latency with the exact setup Freefall uses (the Claude Code CLI, or the HTTP backend for API models),
+/// on a canned screen. Prints a small table and exits. `--base-url` replaces the provider's base URL for
+/// every API model in the run (e.g. a self-hosted server).
 ///
-/// Uses a few hundred tokens per model from your Claude plan.
+/// Uses a few hundred tokens per model from your Claude plan or API account.
 @MainActor
 enum LatencyBench {
     static func run(arguments: [String], settings: AppSettings) async -> Int32 {
-        var models = [settings.model]
-        if let i = arguments.firstIndex(of: "--bench"), i + 1 < arguments.count, !arguments[i + 1].hasPrefix("-") {
-            models = arguments[i + 1].split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+        setvbuf(stdout, nil, _IOLBF, 0)  // stream lines even when stdout is a file (open --stdout)
+        let options = DebugOptions(arguments: arguments)
+        if let problem = options.problem {
+            print(problem)
+            return 2
         }
-        guard let base = ClaudeCLI.makeLaunchConfig(settings: settings.agentSettings) else {
+        var models = [options.modelID ?? settings.model]
+        if let list = DebugOptions.value(after: "--bench", in: arguments) {
+            models = list.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        let needsCLI = models.contains { ModelChoice.apiPreset(for: $0) == nil && !$0.contains("/") }
+        _ = await ClaudeCLI.status(override: settings.claudePath) // finds the CLI off the main thread
+        let base = ClaudeCLI.makeLaunchConfig(settings: settings.agentSettings)
+        if needsCLI, base == nil {
             print("Claude Code CLI not found. Install Claude Code, then run claude in Terminal once to sign in.")
             return 1
         }
-        print("Freefall latency bench: \(base.executablePath)")
-        print("model     spawn→ready  first token  first command  turn total  commands")
+        print("Freefall latency bench" + (needsCLI ? base.map { ": \($0.executablePath)" } ?? "" : ""))
+        print("Each model gets a fresh, pre-warmed session (idle \(Int(warmIdleSeconds)) s, as in the app), then \(tasks.count) instructions.")
+        let width = min(max(9, models.map(\.count).max() ?? 0), 40)
+        print("model".padding(toLength: width, withPad: " ", startingAt: 0) + " turn  first token  first command  turn total  commands")
         var failed = false
         for model in models {
-            var config = base
-            config.model = model
-            let result = await measure(config: config)
+            let result: Outcome
+            let api = DebugOptions.apiConfig(for: model, baseURL: options.baseURL, settings: settings)
+            if let problem = api.problem {
+                result = .failure(problem)
+            } else if let config = api.config {
+                print("# \(model): \(config.providerName) at \(config.baseURL.absoluteString), screenshots \(config.sendsImages ? "on" : "off")")
+                result = await measure { HTTPModelSession(configProvider: { config }) }
+            } else if var config = base {
+                config.model = model
+                let launch = config
+                result = await measure { ClaudeSession(configProvider: { launch }, prewarmStandby: false) }
+            } else {
+                result = .failure("Claude Code CLI not found")
+            }
             switch result {
             case let .success(rows):
                 for (i, row) in rows.enumerated() {
-                    let name = i == 0 ? model.padding(toLength: 9, withPad: " ", startingAt: 0) : "         "
-                    let spawn = i == 0 ? fmt(row.spawnMs) : "     "
-                    print("\(name) \(spawn.leftPad(11))  \(fmt(row.firstTokenMs).leftPad(11))  \(fmt(row.firstCommandMs).leftPad(13))  \(fmt(row.turnMs).leftPad(10))  \(row.commands.joined(separator: " | "))")
+                    let name = (i == 0 ? model : "").padding(toLength: width, withPad: " ", startingAt: 0)
+                    print("\(name) \(String(i + 1).leftPad(4))  \(fmt(row.firstTokenMs).leftPad(11))  \(fmt(row.firstCommandMs).leftPad(13))  \(fmt(row.turnMs).leftPad(10))  \(row.commands.joined(separator: " | "))")
                 }
             case let .failure(message):
                 failed = true
@@ -38,8 +61,12 @@ enum LatencyBench {
         return failed ? 1 : 0
     }
 
+    /// The app spawns Claude Code long before the first instruction; the CLI only finishes starting
+    /// (and emits system/init) once the first message arrives, so the bench idles like the app does.
+    private static let warmIdleSeconds: Double = 3
+    private static let turnTimeoutSeconds: UInt64 = 60
+
     private struct Row {
-        var spawnMs: Int?
         var firstTokenMs: Int?
         var firstCommandMs: Int?
         var turnMs: Int?
@@ -74,40 +101,37 @@ enum LatencyBench {
         "open a new tab",
     ]
 
-    private static func measure(config: ClaudeLaunchConfig) async -> Outcome {
-        let session = ClaudeSession(configProvider: { config }, prewarmStandby: false)
+    private static func measure(makeSession: () -> ClaudeSessioning) async -> Outcome {
+        let session = makeSession()
         defer { session.shutdown() }
 
         var rows: [Row] = []
-        var ready = false
-        var spawnMs: Int?
-        let spawnStart = DispatchTime.now()
         var current: Row?
+        var notice: String?
         var sentAt = DispatchTime.now()
         var parser = StreamingActionParser()
         var resultContinuation: CheckedContinuation<TurnResult?, Never>?
-        var readyContinuation: CheckedContinuation<Void, Never>?
 
         func ms(since t: DispatchTime) -> Int { Int((DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds) / 1_000_000) }
 
         func take(_ results: [ParseResult]) {
             for r in results {
-                if case let .action(a) = r {
+                switch r {
+                case let .action(a):
                     if current?.firstCommandMs == nil { current?.firstCommandMs = ms(since: sentAt) }
                     current?.commands.append(a.shortDescription)
+                case let .prose(text):
+                    current?.commands.append("(prose) \(text.prefix(60))")
+                case let .invalid(line, reason):
+                    current?.commands.append("(invalid: \(reason)) \(line.prefix(60))")
                 }
             }
         }
 
         session.eventHandler = { event in
             switch event {
-            case .initialized:
-                if !ready {
-                    ready = true
-                    spawnMs = ms(since: spawnStart)
-                    readyContinuation?.resume()
-                    readyContinuation = nil
-                }
+            case let .assistant(text, synthetic):
+                if synthetic, !text.isEmpty { notice = text }
             case .messageStart:
                 parser.reset()
             case let .textDelta(t):
@@ -125,29 +149,39 @@ enum LatencyBench {
             }
         }
         session.terminationHandler = { message in
-            readyContinuation?.resume()
-            readyContinuation = nil
-            resultContinuation?.resume(returning: TurnResult(isError: true, subtype: "exited", text: message ?? "Claude Code exited"))
+            resultContinuation?.resume(returning: TurnResult(isError: true, subtype: "exited", text: message ?? "the model session ended"))
             resultContinuation = nil
         }
 
         do {
             try session.start()
         } catch {
-            return .failure("could not launch Claude Code: \(error.localizedDescription)")
+            return .failure("could not start the session: \(error.localizedDescription)")
         }
-        if !ready {
-            await withCheckedContinuation { readyContinuation = $0 }
-        }
-        for (i, task) in tasks.enumerated() {
-            current = Row(spawnMs: i == 0 ? spawnMs : nil, commands: [])
+        try? await Task.sleep(nanoseconds: UInt64(warmIdleSeconds * 1_000_000_000))
+        for task in tasks {
+            current = Row(commands: [])
+            notice = nil
             sentAt = DispatchTime.now()
             do {
                 try session.send(text: TurnMessage.task(task, observation: screen), imageJPEG: nil, priority: nil)
             } catch {
                 return .failure("send failed: \(error.localizedDescription)")
             }
+            let timeout = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: turnTimeoutSeconds * 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                resultContinuation?.resume(returning: TurnResult(isError: true, subtype: "timeout",
+                                                                 text: "no reply within \(turnTimeoutSeconds) s"))
+                resultContinuation = nil
+            }
             let result = await withCheckedContinuation { resultContinuation = $0 }
+            timeout.cancel()
+            if let notice, current?.commands.isEmpty ?? true {
+                let lower = notice.lowercased()
+                let auth = lower.contains("login") || lower.contains("log in") || lower.contains("sign in") || lower.contains("auth")
+                return .failure(notice + (auth ? " (Claude Code can't use its sign-in from here: run claude in Terminal and sign in)" : ""))
+            }
             if let result, result.isError {
                 let hint = result.looksLikeAuthError ? " (Claude rejected the sign-in: run claude in Terminal and sign in again)" : ""
                 return .failure((result.text ?? "error") + hint)

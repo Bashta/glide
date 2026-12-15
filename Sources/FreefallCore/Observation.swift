@@ -139,7 +139,7 @@ public enum ObservationFormatter {
         case "AXWindow": return "window"
         default:
             let trimmed = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
-            return trimmed.lowercased()
+            return clean(trimmed.lowercased(), max: 40)
         }
     }
 
@@ -199,7 +199,7 @@ public enum ObservationFormatter {
             }
         }
         if !obs.runningApps.isEmpty {
-            out.append("running apps: " + obs.runningApps.prefix(30).joined(separator: ", "))
+            out.append("running apps: " + obs.runningApps.prefix(30).map { clean($0, max: 60) }.joined(separator: ", "))
         }
         if !feedback.isEmpty {
             out.append("results of your last commands:")
@@ -209,15 +209,42 @@ public enum ObservationFormatter {
         return out.joined(separator: "\n")
     }
 
+    /// Makes screen text (labels, values, titles, app names, feedback) safe to quote on one line:
+    /// every line break, control character and run of spaces becomes a single space, `"` becomes `'`,
+    /// and a `<` that could open a tag becomes `‹`, so on-screen text can never look like the end of
+    /// the `<screen>` block or a `<user>` message. Truncated to `max` characters.
     static func clean(_ s: String, max: Int) -> String {
-        var t = s.replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\t", with: " ")
-            .replacingOccurrences(of: "\"", with: "'")
-        while t.contains("  ") { t = t.replacingOccurrences(of: "  ", with: " ") }
-        t = t.trimmingCharacters(in: .whitespaces)
+        var scalars = String.UnicodeScalarView()
+        var pendingSpace = false
+        var iterator = s.unicodeScalars.makeIterator()
+        var next = iterator.next()
+        while let scalar = next {
+            next = iterator.next()
+            switch scalar.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator, .spaceSeparator:
+                pendingSpace = !scalars.isEmpty // Leading and trailing spaces are dropped.
+                continue
+            default:
+                break
+            }
+            if pendingSpace {
+                scalars.append(" ")
+                pendingSpace = false
+            }
+            switch scalar {
+            case "\"": scalars.append("'")
+            case "<" where next.map(startsTag) ?? false: scalars.append("‹")
+            default: scalars.append(scalar)
+            }
+        }
+        var t = String(scalars)
         if t.count > max { t = String(t.prefix(max - 1)) + "…" }
         return t
+    }
+
+    /// `<` followed by this could read as a tag (`<screen>`, `</user>`, `<!--`, `<?xml`).
+    private static func startsTag(_ scalar: Unicode.Scalar) -> Bool {
+        scalar == "/" || scalar == "!" || scalar == "?" || scalar.properties.isAlphabetic
     }
 
     private static let timeFormatter: DateFormatter = {

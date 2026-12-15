@@ -1,17 +1,39 @@
 import AppKit
 import FreefallCore
 
-/// `Freefall --dry-run "task"`: reads the real screen (read-only), asks Claude, and prints the
-/// commands it would run without executing any of them. One model turn; nothing is clicked or typed.
+/// `Freefall --dry-run "task" [--model <id>] [--base-url <url>]`: reads the real screen (read-only), asks
+/// the model, and prints the commands it would run without executing any of them. One model turn; nothing
+/// is clicked or typed. Works with Claude Code models and any "<preset>/<model>" id (keys come from
+/// FREEFALL_<PRESET>_API_KEY or the Keychain).
 @MainActor
 enum DryRun {
-    static func run(task: String, settings: AppSettings, perception: PerceptionEngine) async -> Int32 {
-        let session = ClaudeSession(configProvider: { ClaudeCLI.makeLaunchConfig(settings: settings.agentSettings) },
+    static func run(task: String, options: DebugOptions, settings: AppSettings, perception: PerceptionEngine) async -> Int32 {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        if let problem = options.problem {
+            print(problem)
+            return 2
+        }
+        let modelID = options.modelID ?? settings.model
+        var agentSettings = settings.agentSettings
+        agentSettings.model = modelID
+        let session: ClaudeSessioning
+        let api = DebugOptions.apiConfig(for: modelID, baseURL: options.baseURL, settings: settings)
+        if let problem = api.problem {
+            print("error: \(problem)")
+            return 2
+        }
+        if let config = api.config {
+            print("model: \(config.model) on \(config.providerName) (\(config.baseURL.absoluteString)), screenshots \(config.sendsImages ? "on" : "off")\n")
+            session = HTTPModelSession(configProvider: { config })
+        } else {
+            _ = await ClaudeCLI.status(override: settings.claudePath) // finds the CLI off the main thread
+            let launch = agentSettings
+            session = ClaudeSession(configProvider: { ClaudeCLI.makeLaunchConfig(settings: launch) },
                                     prewarmStandby: false)
+        }
         defer { session.shutdown() }
         let executor = PrintingExecutor()
         let ui = PrintingUI()
-        var agentSettings = settings.agentSettings
         agentSettings.maxStepsPerTask = 0 // stop after the first reply
         let frozen = agentSettings
         let agent = AgentController(session: session, perception: perception, executor: executor, ui: ui,

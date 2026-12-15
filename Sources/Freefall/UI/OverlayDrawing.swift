@@ -38,7 +38,7 @@ enum OverlayDrawing {
     private static let notePadding = CGSize(width: 12, height: 9)
     private static let screenMargin: CGFloat = 8
     private static let strokeWidth: CGFloat = 3
-    private static let haloColor = NSColor.black.withAlphaComponent(0.28).cgColor
+    private static let haloColor = NSColor.black.withAlphaComponent(0.2).cgColor
 
     // MARK: - Planning
 
@@ -280,7 +280,7 @@ enum OverlayDrawing {
             switch element {
             case let .stroke(path, width, isDrawOn):
                 // A faint dark halo under the colored stroke keeps it legible on any background.
-                let halo = shapeLayer(path: path, stroke: haloColor, width: width + 2.5, scale: scale)
+                let halo = shapeLayer(path: path, stroke: haloColor, width: width + 2, scale: scale)
                 let line = shapeLayer(path: path, stroke: color, width: width, scale: scale)
                 group.addSublayer(halo)
                 group.addSublayer(line)

@@ -24,7 +24,10 @@ final class InputController {
     private static let pasteThreshold = 400
     private static let unicodeChunkLength = 16
     private static let scrollChunkLines = 3
-    private static let pasteboardRestoreDelay: Duration = .milliseconds(400)
+    /// Longest wait before the user's clipboard is restored after a paste.
+    private static let pasteLandTimeout: TimeInterval = 2
+    /// Extra wait after the pasted text shows up in the field.
+    private static let pasteRestoreGrace: Duration = .milliseconds(100)
     /// nspasteboard.org convention: clipboard managers skip transient content.
     private static let transientPasteboardType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
     /// Modifier keys in the order they are pressed (released in reverse).
@@ -158,8 +161,8 @@ final class InputController {
     /// text goes in Unicode chunks of ≤ 16 UTF-16 units. Text over 400 characters is pasted.
     func type(_ text: String) async {
         guard !text.isEmpty, !Task.isCancelled else { return }
-        if text.count > Self.pasteThreshold {
-            paste(text)
+        if willPaste(text) {
+            await paste(text)
             return
         }
         var previousWasKey = false
@@ -177,6 +180,12 @@ final class InputController {
             }
             previousWasKey = isKey
         }
+    }
+
+    /// Whether `type` pastes `text` (over 400 characters) instead of typing it. A paste inserts
+    /// Tabs and Returns as characters, so it never moves focus.
+    func willPaste(_ text: String) -> Bool {
+        text.count > Self.pasteThreshold
     }
 
     /// Presses each combo (honoring `repeatCount`) with its modifiers, ~12 ms apart.
@@ -346,9 +355,15 @@ final class InputController {
 
     // MARK: - Private: paste
 
-    /// Puts `text` on the pasteboard, presses ⌘V, and restores the user's clipboard ~400 ms later
-    /// (unless something else has written to the pasteboard in the meantime).
-    private func paste(_ text: String) {
+    /// Puts `text` on the pasteboard, presses ⌘V, and restores the user's clipboard once the paste
+    /// has landed: when the focused field shows the text (plus a short grace), or after 2 s if
+    /// that can't be seen. A fixed short delay could restore before a busy app reads the
+    /// pasteboard, and the app would then paste the user's own clipboard (often a password just
+    /// copied). Nothing is restored if something else writes to the pasteboard in the meantime.
+    private func paste(_ text: String) async {
+        // Read the focused field before ⌘V, to notice when the app has handled it.
+        let probe = await ActuationAX.focusedTextProbe()
+        guard !Task.isCancelled else { return }
         let pasteboard = NSPasteboard.general
         let original: [NSPasteboardItem]
         if let pending = pendingPasteboardRestore {
@@ -373,8 +388,15 @@ final class InputController {
         pressOnce(KeyCombo(modifiers: [.command], key: "v"))
 
         // Not tied to the caller's task: the clipboard is restored even if the action is cancelled.
+        let insertedCount = text.utf16.count
         let task = Task { [weak self] in
-            try? await Task.sleep(for: Self.pasteboardRestoreDelay)
+            if let probe {
+                if await ActuationAX.waitForInsertion(of: insertedCount, into: probe, timeout: Self.pasteLandTimeout) {
+                    try? await Task.sleep(for: Self.pasteRestoreGrace)
+                }
+            } else {
+                try? await Task.sleep(for: .seconds(Self.pasteLandTimeout))
+            }
             guard !Task.isCancelled else { return }
             Self.restore(original, to: pasteboard, ifChangeCount: changeCount)
             self?.pendingPasteboardRestore = nil

@@ -35,8 +35,15 @@ enum AppLauncherError: LocalizedError {
 /// 4. A bare domain or domain/path (`apple.com`, `github.com/x`) → `https://…`.
 /// 5. Fuzzy app name: the name or a word of it starts with the query, else a substring match;
 ///    within each group running apps win, then the shortest name.
+///
+/// Apps, web pages (http/https), mail drafts (mailto), plain folders and apps in the standard
+/// Applications folders open directly. Any other file (a script, document or package) or URL
+/// scheme can run code or connect somewhere, so `open` asks first, naming the exact path or URL.
 @MainActor
 final class AppLauncher {
+    /// Schemes that open without asking: web pages and a new mail draft.
+    private static let trustedSchemes: Set<String> = ["http", "https", "mailto"]
+    private static let maxPromptTargetLength = 200
     private static let indexLifetime: TimeInterval = 60
     private static let frontmostTimeout: TimeInterval = 3
     private static let frontmostPoll: Duration = .milliseconds(25)
@@ -92,12 +99,17 @@ final class AppLauncher {
     }
 
     /// Opens `target` (URL, path, app name or bundle id). Returns a short result such as
-    /// "opened Safari". Throws `AppLauncherError` (with name suggestions) or `CancellationError`.
-    func open(_ target: String) async throws -> String {
+    /// "opened Safari". Before opening a file or URL that needs approval (see the type comment),
+    /// awaits `approve` with a question naming it; `approve` throws to cancel the open.
+    /// Throws `AppLauncherError` (with name suggestions), `CancellationError`, or what `approve` throws.
+    func open(_ target: String, approve: (String) async throws -> Void) async throws -> String {
         let query = target.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`“”‘’")))
         guard !query.isEmpty else { throw AppLauncherError.emptyTarget }
 
-        if let url = Self.explicitURL(from: query) { return try await openURL(url) }
+        if let url = Self.explicitURL(from: query) {
+            if let prompt = Self.approvalPrompt(for: url) { try await approve(prompt) }
+            return try await openURL(url)
+        }
 
         let key = Self.normalize(query)
         let aliasKey = Self.aliases[key].map(Self.normalize)
@@ -375,6 +387,38 @@ final class AppLauncher {
         return previous[b.count]
     }
 
+    // MARK: - Web pages in the current tab
+
+    /// Browsers whose address bar is focused by ⌘L.
+    private static let browserBundleIDs: Set<String> = [
+        "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "com.google.Chrome.canary",
+        "company.thebrowser.Browser", "com.brave.Browser", "com.microsoft.edgemac", "org.mozilla.firefox",
+        "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "app.zen-browser.zen", "org.chromium.Chromium",
+    ]
+
+    /// The web page `target` names (`https://…` or a bare domain such as `youtube.com`), or nil.
+    static func webURL(for target: String) -> URL? {
+        let query = target.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`“”‘’")))
+        guard !query.isEmpty else { return nil }
+        if let url = explicitURL(from: query) {
+            return ["http", "https"].contains(url.scheme?.lowercased() ?? "") ? url : nil
+        }
+        return bareDomainURL(from: query)
+    }
+
+    /// The frontmost app's name when it is a browser with a window open, so a web page can load in
+    /// its current tab (⌘L, address, Return) like a person would, instead of `NSWorkspace.open`
+    /// adding a new tab, possibly in another browser, for every page.
+    static func frontmostBrowserWithWindow() -> String? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              let bundleID = app.bundleIdentifier, browserBundleIDs.contains(bundleID) else { return nil }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &window) == .success,
+              window != nil else { return nil }
+        return app.localizedName ?? "browser"
+    }
+
     // MARK: - Classification
 
     /// Lowercased, diacritic-insensitive, ".app" stripped, separators (- _ .) as single spaces.
@@ -402,6 +446,41 @@ final class AppLauncher {
             return makeURL(query)
         }
         return nil
+    }
+
+    /// The question to ask before opening `url`, or nil if it opens directly: a web or mail link,
+    /// a plain folder, a missing file (opening it just fails), or an app in a standard
+    /// Applications folder. The question shows the exact path or URL, not the model's wording.
+    private static func approvalPrompt(for url: URL) -> String? {
+        if url.isFileURL {
+            guard fileNeedsApproval(url) else { return nil }
+            let path = (url.standardizedFileURL.path as NSString).abbreviatingWithTildeInPath
+            return "Open \(path.truncatedForDisplay(maxPromptTargetLength))?"
+        }
+        if trustedSchemes.contains(url.scheme?.lowercased() ?? "") { return nil }
+        return "Open \(url.absoluteString.truncatedForDisplay(maxPromptTargetLength))?"
+    }
+
+    /// Files, packages and apps outside the standard folders can run code when opened (a
+    /// `.command` script runs in Terminal); plain folders just open in Finder.
+    private static func fileNeedsApproval(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else { return false }
+        guard isDirectory.boolValue else { return true }
+        guard NSWorkspace.shared.isFilePackage(atPath: path) else { return false }
+        return !isStandardApp(atPath: path)
+    }
+
+    /// An `.app` bundle (also after resolving symlinks) inside /Applications, /System/Applications,
+    /// ~/Applications or /System/Library/CoreServices, the folders the app index scans.
+    private static func isStandardApp(atPath path: String) -> Bool {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard (path as NSString).pathExtension.lowercased() == "app",
+              resolved.pathExtension.lowercased() == "app" else { return false }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let folders = ["/Applications", "/System/Applications", "/System/Library/CoreServices", home + "/Applications"]
+        return folders.contains { path.hasPrefix($0 + "/") }
     }
 
     /// `apple.com`, `github.com/x`, `192.168.1.1/admin` → https (http for IPv4 addresses).

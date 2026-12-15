@@ -20,6 +20,8 @@ final class CommandPanelModel: ObservableObject {
     @Published var activity: String?
     /// The pending confirmation question, if any.
     @Published var confirmation: String?
+    /// The panel has keyboard focus, so Return / Escape reach it (the confirm card shows those keys only then).
+    @Published var panelIsKey = false
     @Published var metrics: TurnMetrics?
     @Published var setupHint: String?
     @Published var modelID: String
@@ -59,10 +61,9 @@ final class CommandPanelModel: ObservableObject {
         if let instruction { append(.user, instruction) }
     }
 
-    /// Model choices for the menu, including the current one if it isn't a preset.
-    var modelChoices: [ModelChoice] {
-        ModelChoice.all.contains { $0.id == modelID } ? ModelChoice.all : ModelChoice.all + [ModelChoice.named(modelID)]
-    }
+    /// The model menu: Claude Code, then each usable API provider (rebuilt by the controller when a
+    /// key, base URL or the model changes).
+    @Published var modelSections: [ModelMenuSection] = []
 
     var latencyText: String? {
         guard let metrics else { return nil }
@@ -75,7 +76,7 @@ final class CommandPanelModel: ObservableObject {
 
     var hasDetails: Bool {
         setupHint != nil || !(liveTranscript ?? "").isEmpty || !messages.isEmpty
-            || activity != nil || confirmation != nil || latencyText != nil
+            || !(activity ?? "").isEmpty || confirmation != nil || latencyText != nil
     }
 }
 

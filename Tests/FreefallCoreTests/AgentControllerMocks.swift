@@ -57,6 +57,8 @@ extension TurnResult {
 final class MockPerception: Perceiving {
     var elementCount = 20
     var menuItems = 0
+    /// Labels by element id (default "Button N").
+    var labels: [Int: String] = [:]
     var accessibilityAvailable = true
     var screenRecordingAvailable = true
     /// `includeScreenshot` of every call.
@@ -78,7 +80,8 @@ final class MockPerception: Perceiving {
             UIElementInfo(id: 100 + $0, role: "AXMenuBarItem", label: "Menu\($0)", frame: CGRect(x: 10 * $0, y: 0, width: 10, height: 10), isMenuBarItem: true)
         }
         let rest = (0..<elementCount).map {
-            UIElementInfo(id: $0 + 1, role: "AXButton", label: "Button \($0 + 1)", frame: CGRect(x: 20, y: 30 * $0, width: 40, height: 20))
+            UIElementInfo(id: $0 + 1, role: "AXButton", label: labels[$0 + 1] ?? "Button \($0 + 1)",
+                          frame: CGRect(x: 20, y: 30 * $0, width: 40, height: 20))
         }
         return ScreenObservation(appName: "TestApp", windowTitle: "Window \(n)", canvas: .unknown,
                                  elements: menu + rest,

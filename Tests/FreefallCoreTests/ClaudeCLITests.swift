@@ -30,6 +30,14 @@ final class ClaudeCLITests: XCTestCase {
         XCTAssertEqual(ClaudeCLI.locate(override: "  \(path)\n"), path)
     }
 
+    func testResolveOffTheMainThread() async throws {
+        let path = try makeFile("bin/claude", executable: true)
+        let resolved = await ClaudeCLI.resolve(override: path)
+        XCTAssertEqual(resolved, path)
+        let onMain = await MainActor.run { ClaudeCLI.locate(override: path) }
+        XCTAssertEqual(onMain, path)
+    }
+
     func testUnusableOverrideFallsBackToAutoDetection() throws {
         let notExecutable = try makeFile("bin/claude", executable: false)
         let auto = ClaudeCLI.locate(override: "")

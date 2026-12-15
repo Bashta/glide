@@ -113,6 +113,22 @@ public struct TurnMetrics: Sendable, Equatable {
 public protocol Perceiving: AnyObject {
     /// Snapshot of the frontmost app. Should usually finish within ~250 ms.
     func observe(includeScreenshot: Bool) async -> ScreenObservation
+    /// A snapshot that carries a screenshot only when `needsScreenshot` says the element list isn't
+    /// enough (sparse, or no Accessibility), and Screen Recording is available. Implementations should
+    /// decide right after reading the tree and capture in the same pass, for the display and canvas
+    /// already worked out (any frame since the pass started will do), instead of observing twice.
+    /// `needsScreenshot` is pure and may be called on any thread. The default implementation observes
+    /// a second time with a screenshot.
+    func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool) async -> ScreenObservation
+}
+
+extension Perceiving {
+    @MainActor
+    public func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool) async -> ScreenObservation {
+        let first = await observe(includeScreenshot: false)
+        guard first.screenshotJPEG == nil, first.screenRecordingAvailable, needsScreenshot(first) else { return first }
+        return await observe(includeScreenshot: true)
+    }
 }
 
 /// Runs actions in order, one at a time.

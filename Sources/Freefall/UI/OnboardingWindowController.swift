@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import FreefallCore
 
-/// First-run window: Claude Code status plus the permissions Freefall needs, with live state.
+/// First-run window: the AI model (Claude Code or an API provider) plus the permissions Freefall needs, with live state.
 @MainActor
 final class OnboardingWindowController: NSObject, NSWindowDelegate {
     /// Called after the user presses Start or Continue anyway (the window is already closed).
@@ -32,11 +32,36 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         window.isMovableByWindowBackground = true
         window.delegate = self
         let host = NSHostingView(rootView: OnboardingView(
+            settings: settings,
+            keys: APIKeyStore.shared,
             permissions: permissionMonitor,
             claude: self.claudeStatus,
             hotKeyName: hotKeyName,
-            onFinish: { [weak self] in self?.finish() }))
+            onFinish: { [weak self] in self?.finish() },
+            onHeightChange: { [weak self] height in self?.fitHeight(height) }))
+        // The window follows the content's height (step 1 grows with an API provider's rows) instead.
+        host.sizingOptions = []
         window.contentView = host
+    }
+
+    /// Resizes the window to the content's ideal height, keeping its top edge (within the screen).
+    private func fitHeight(_ height: CGFloat) {
+        let target = ceil(height)
+        guard target > 0, abs(window.frame.height - target) > 0.5 else { return }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                var frame = self.window.frame
+                let maxHeight = (self.window.screen ?? NSScreen.main)?.visibleFrame.height ?? target
+                let newHeight = min(target, maxHeight)
+                frame.origin.y += frame.height - newHeight
+                frame.size.height = newHeight
+                if let visible = (self.window.screen ?? NSScreen.main)?.visibleFrame, frame.minY < visible.minY {
+                    frame.origin.y = visible.minY
+                }
+                self.window.setFrame(frame, display: true, animate: false)
+            }
+        }
     }
 
     func show() {
@@ -45,6 +70,11 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
         permissionMonitor.setActive(true)
         if !claudeStatus.isChecking { claudeStatus.recheck() }
+    }
+
+    /// Debug (`--panel-snapshot`): renders the window's content to a PNG.
+    func debugSnapshot(to url: URL) -> String {
+        window.uiDebugSnapshot(to: url)
     }
 
     private func finish() {
@@ -72,10 +102,14 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 // MARK: - View
 
 private struct OnboardingView: View {
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var keys: APIKeyStore
     @ObservedObject var permissions: UIPermissionMonitor
     @ObservedObject var claude: UIClaudeStatusModel
     let hotKeyName: String
     let onFinish: () -> Void
+    let onHeightChange: (CGFloat) -> Void
+    @StateObject private var providerState = UIProviderSetupState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -83,9 +117,30 @@ private struct OnboardingView: View {
                 .padding(.top, 36)
                 .padding(.bottom, 24)
             VStack(alignment: .leading, spacing: 0) {
-                OnboardingStep(number: 1, title: "Claude Code installed and signed in",
-                               state: claudeState, isBusy: claude.isChecking) {
-                    claudeDetail
+                OnboardingStep(number: 1, title: "AI model: " + (settings.apiPreset?.title ?? "Claude Code"),
+                               state: aiState, isBusy: !usesAPI && claude.isChecking) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Picker("AI model", selection: Binding(get: { settings.providerID },
+                                                              set: { settings.selectProvider($0) })) {
+                            Text("Claude Code (subscription)").tag(AppSettings.claudeProviderID)
+                            Divider()
+                            ForEach(ModelPreset.all) { Text($0.title).tag($0.id) }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 300, alignment: .leading)
+                        if let preset = settings.apiPreset {
+                            VStack(alignment: .leading, spacing: 8) {
+                                UIProviderSetup(preset: preset, settings: settings, keys: keys,
+                                                state: providerState, compact: true)
+                                Text(settings.privacyNote(for: preset))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.tertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        } else {
+                            claudeDetail
+                        }
+                    }
                 }
                 Divider().padding(.leading, 40)
                 permissionStep(number: 2, kinds: [.screenRecording], title: "Screen Recording") {
@@ -110,6 +165,20 @@ private struct OnboardingView: View {
         .padding(.bottom, 24)
         .frame(width: 560)
         .frame(minHeight: 620)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(GeometryReader { proxy in
+            Color.clear.preference(key: OnboardingHeightKey.self, value: proxy.size.height)
+        })
+        .onPreferenceChange(OnboardingHeightKey.self) { onHeightChange($0) }
+        .frame(maxHeight: .infinity, alignment: .top)
+        .onAppear(perform: resetProviderState)
+        .onChange(of: settings.providerID) { _, _ in resetProviderState() }
+    }
+
+    private func resetProviderState() {
+        if let preset = settings.apiPreset, providerState.presetID != preset.id {
+            providerState.reset(for: preset, settings: settings)
+        }
     }
 
     private var header: some View {
@@ -120,7 +189,7 @@ private struct OnboardingView: View {
                 .accessibilityHidden(true)
             Text("Welcome to Freefall")
                 .font(.system(size: 24, weight: .semibold))
-            Text("Let Claude use your Mac with you. Type or talk; it clicks, types and points things out while you watch.")
+            Text("Let an AI model use your Mac with you. Type or talk; it clicks, types and points things out while you watch.")
                 .font(.system(size: 13.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -131,16 +200,16 @@ private struct OnboardingView: View {
     private var claudeDetail: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let status = claude.status, !status.isInstalled {
-                Text("Install Claude Code, then sign in:")
-                UICommandSnippet(command: "npm install -g @anthropic-ai/claude-code")
+                Text("Install Claude Code, then run claude in Terminal once to sign in:")
+                UICommandSnippet(command: "curl -fsSL https://claude.ai/install.sh | bash")
             } else if claude.isReady, let status = claude.status {
                 Text(status.version.map { "Claude Code \($0) is ready." } ?? "Claude Code is ready.")
             } else {
-                Text("Run this in Terminal to use your Claude subscription:")
+                Text("Freefall uses the Claude Code you already use in Terminal, with your subscription. If claude works in Terminal, you're set. If not, run it once and sign in:")
             }
             HStack(spacing: 10) {
                 if !claude.isReady {
-                    UICommandSnippet(command: "claude auth login")
+                    UICommandSnippet(command: "claude")
                 }
                 Button("Re-check") { claude.recheck() }
                     .disabled(claude.isChecking)
@@ -158,9 +227,10 @@ private struct OnboardingView: View {
                                               @ViewBuilder detail: () -> Detail) -> some View {
         let state = PermissionState.uiCombined(kinds.map(permissions.state))
         let requesting = kinds.contains { permissions.requesting.contains($0) }
+        let detailView = detail()
         return OnboardingStep(number: number, title: title, optional: optional, state: state, isBusy: requesting) {
             VStack(alignment: .leading, spacing: 8) {
-                detail()
+                detailView
                 if state != .granted {
                     HStack(spacing: 10) {
                         Button("Grant") { permissions.requestInOrder(kinds) }
@@ -195,15 +265,35 @@ private struct OnboardingView: View {
         }
     }
 
+    private var usesAPI: Bool { settings.apiPreset != nil }
+
+    /// Step 1: the selected AI is usable (Claude Code signed in, or the provider has its key, base URL and
+    /// model).
+    private var aiState: PermissionState {
+        if settings.apiPreset != nil { return aiReady ? .granted : .denied }
+        return claudeState
+    }
+
+    private var aiReady: Bool {
+        if settings.apiPreset != nil { return settings.apiSetupProblem(keys: keys) == nil }
+        return claude.isReady
+    }
+
     private var claudeState: PermissionState {
         guard let status = claude.status else { return .notDetermined }
         return status.isInstalled && status.loggedIn ? .granted : .denied
     }
 
-    /// Claude Code ready plus every required permission granted.
+    /// The AI model ready plus every required permission granted.
     private var requiredReady: Bool {
-        claude.isReady && PermissionKind.allCases.filter(\.isRequired).allSatisfy { permissions.state($0) == .granted }
+        aiReady && PermissionKind.allCases.filter(\.isRequired).allSatisfy { permissions.state($0) == .granted }
     }
+}
+
+/// The onboarding content's ideal height, so the window can fit it.
+private struct OnboardingHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 /// One numbered checklist row with a live status icon.

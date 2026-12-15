@@ -22,12 +22,51 @@ enum ActuationAX {
         case failed
     }
 
+    /// Whether the focused element is a password field.
+    enum FieldSecurity: Sendable {
+        case secure
+        case notSecure
+        /// The focus couldn't be read (the app didn't answer, or AX failed): it may be secure.
+        case unknown
+    }
+
+    /// The keyboard focus at one moment.
+    struct FocusedField: @unchecked Sendable {
+        /// nil when nothing is focused, the focus is in Freefall, or it couldn't be read.
+        var element: AXUIElement?
+        var role: String?
+        var security: FieldSecurity
+
+        /// Both readings name the same (known) element.
+        func isSameElement(as other: FocusedField) -> Bool {
+            guard let element, let otherElement = other.element else { return false }
+            return CFEqual(element, otherElement)
+        }
+    }
+
+    /// A text element's length (UTF-16 units) and selection, read together.
+    struct TextState: Sendable {
+        var length: Int?
+        var selectionLocation: Int?
+        var selectionLength: Int?
+    }
+
+    /// The focused text element and its state just before a paste.
+    struct TextProbe: @unchecked Sendable {
+        let element: AXUIElement
+        let state: TextState
+    }
+
     /// Per-element timeout for frame and focus queries.
     static let queryTimeout: Float = 0.3
+    /// Second try for a focus read that timed out. Focus reads run off the main thread, so the
+    /// longer limit never stalls the UI.
+    static let retryTimeout: Float = 1
     /// Per-element timeout for AXPress. Pressing a menu bar item (or an item that opens a modal)
     /// blocks until the menu or modal closes. The request is already delivered when the timeout
     /// hits, so a timeout counts as performed and this short value just bounds the wait.
     static let pressTimeout: Float = 0.1
+    private static let textPoll: Duration = .milliseconds(50)
 
     /// The element's live frame in Quartz global points (position and size read in one round trip).
     static func currentFrame(of element: AXUIElement) -> FrameReading {
@@ -50,21 +89,52 @@ enum ActuationAX {
         return .unavailable
     }
 
-    /// True when the system-wide focused element is a secure (password) text field.
+    /// The system-wide keyboard focus and whether it is a password field, read off the main
+    /// thread. A read that times out is retried once with a longer limit; a focus that still
+    /// can't be read is `.unknown`, never "not secure". Focus inside Freefall counts as not
+    /// secure: keys sent there never reach another app's password field (and the executor hands
+    /// the keyboard back to the controlled app before it reads the focus).
     ///
     /// Equivalent to `AXFocusedUIElement` of the system-wide element, but asked of the focused
     /// application directly so the query can carry its own short timeout.
-    static func focusedElementIsSecure() -> Bool {
-        guard let app = focusedApplication() else { return false }
-        // Querying our own process from the main thread would stall until the timeout; the agent
-        // never types into Freefall's own windows anyway.
-        var pid: pid_t = 0
-        if AXUIElementGetPid(app, &pid) == .success, pid == ProcessInfo.processInfo.processIdentifier { return false }
-        AXUIElementSetMessagingTimeout(app, queryTimeout)
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = axElement(focusedRef) else { return false }
-        return isSecureTextField(focused)
+    @MainActor
+    static func focusedField() async -> FocusedField {
+        let context = FocusContext.current()
+        return await Task.detached(priority: .userInitiated) { readFocusedField(context) }.value
+    }
+
+    /// The focused text element and its current length and selection, to notice when a paste
+    /// has landed. Nil when there is no readable text element outside Freefall.
+    @MainActor
+    static func focusedTextProbe() async -> TextProbe? {
+        let context = FocusContext.current()
+        return await Task.detached(priority: .userInitiated) { () -> TextProbe? in
+            guard case .element(let element) = lookUpFocus(context, timeout: queryTimeout),
+                  let state = readTextState(element) else { return nil }
+            return TextProbe(element: element, state: state)
+        }.value
+    }
+
+    /// Waits until `probe`'s element shows at least half of `count` inserted UTF-16 units (by its
+    /// length, or by caret position when it reports no length), i.e. the app has handled the
+    /// paste. Half, because apps may drop characters (newlines in a single-line field), and
+    /// because a smaller change can come from earlier keystrokes the app was still processing.
+    /// Returns false after `timeout` or on cancellation. Runs off the main thread.
+    static func waitForInsertion(of count: Int, into probe: TextProbe, timeout: TimeInterval) async -> Bool {
+        let needed = max(1, count / 2)
+        let base = probe.state
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            do { try await Task.sleep(for: textPoll) } catch { return false }
+            guard let state = readTextState(probe.element) else { continue }
+            if let length = state.length, let baseLength = base.length {
+                if length - (baseLength - (base.selectionLength ?? 0)) >= needed { return true }
+            } else if let caret = state.selectionLocation, let baseCaret = base.selectionLocation,
+                      caret - baseCaret >= needed {
+                return true
+            }
+        }
+        return false
     }
 
     /// Performs AXPress off the main thread if the element supports it.
@@ -89,25 +159,115 @@ enum ActuationAX {
         let element: AXUIElement
     }
 
-    private static func focusedApplication() -> AXUIElement? {
+    /// The frontmost app (fallback for the focused-application lookup) and Freefall's own pid,
+    /// captured on the main thread for reads that run in the background.
+    private struct FocusContext: Sendable {
+        let frontmostPID: pid_t?
+        let ownPID: pid_t
+
+        @MainActor
+        static func current() -> FocusContext {
+            FocusContext(frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                         ownPID: ProcessInfo.processInfo.processIdentifier)
+        }
+    }
+
+    private enum FocusLookup {
+        case element(AXUIElement)
+        /// Freefall itself has keyboard focus.
+        case ownProcess
+        /// The app reports no focused element (or doesn't support the attribute).
+        case nothing
+        /// The app didn't answer in time.
+        case timedOut
+        /// No focused app, or AX failed (e.g. no permission).
+        case failed
+    }
+
+    private static func lookUpFocus(_ context: FocusContext, timeout: Float) -> FocusLookup {
+        guard let app = focusedApplication(frontmostPID: context.frontmostPID) else { return .failed }
+        // Querying our own process could stall until the timeout while the main thread waits.
+        var pid: pid_t = 0
+        if AXUIElementGetPid(app, &pid) == .success, pid == context.ownPID { return .ownProcess }
+        AXUIElementSetMessagingTimeout(app, timeout)
+        var focusedRef: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focusedRef) {
+        case .success:
+            guard let focused = axElement(focusedRef) else { return .nothing }
+            return .element(focused)
+        case .cannotComplete:
+            return .timedOut
+        case .noValue, .attributeUnsupported, .notImplemented, .invalidUIElement:
+            return .nothing
+        default:
+            return .failed
+        }
+    }
+
+    private static func readFocusedField(_ context: FocusContext) -> FocusedField {
+        for timeout in [queryTimeout, retryTimeout] {
+            switch lookUpFocus(context, timeout: timeout) {
+            case .element(let element):
+                if let field = describe(element, timeout: timeout) { return field }
+            case .ownProcess, .nothing:
+                return FocusedField(element: nil, role: nil, security: .notSecure)
+            case .timedOut:
+                continue
+            case .failed:
+                return FocusedField(element: nil, role: nil, security: .unknown)
+            }
+        }
+        return FocusedField(element: nil, role: nil, security: .unknown)
+    }
+
+    /// Role and secure-ness of the focused element; nil when it didn't answer in time or went
+    /// away mid-read (focus moved), so the caller tries again.
+    private static func describe(_ element: AXUIElement, timeout: Float) -> FocusedField? {
+        AXUIElementSetMessagingTimeout(element, timeout)
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
+        var values: CFArray?
+        switch AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) {
+        case .success:
+            break
+        case .cannotComplete, .invalidUIElement:
+            return nil
+        default:
+            return FocusedField(element: element, role: nil, security: .unknown)
+        }
+        guard let list = values as? [AnyObject], list.count == 2 else {
+            return FocusedField(element: element, role: nil, security: .unknown)
+        }
+        let secure = kAXSecureTextFieldSubrole as String
+        let isSecure = list.contains { ($0 as? String) == secure }
+        return FocusedField(element: element, role: list[0] as? String, security: isSecure ? .secure : .notSecure)
+    }
+
+    /// Length and selection of a text element; nil if it reports neither.
+    private static func readTextState(_ element: AXUIElement) -> TextState? {
+        AXUIElementSetMessagingTimeout(element, queryTimeout)
+        let attributes = [kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute] as CFArray
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
+              let list = values as? [AnyObject], list.count == 2 else { return nil }
+        let length = (list[0] as? NSNumber)?.intValue
+        var range = CFRange()
+        var hasRange = false
+        if let value = axValue(list[1]) { hasRange = AXValueGetValue(value, .cfRange, &range) }
+        guard length != nil || hasRange else { return nil }
+        return TextState(length: length,
+                         selectionLocation: hasRange ? range.location : nil,
+                         selectionLength: hasRange ? range.length : nil)
+    }
+
+    private static func focusedApplication(frontmostPID: pid_t?) -> AXUIElement? {
         let systemWide = AXUIElementCreateSystemWide()
         var appRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
            let app = axElement(appRef) {
             return app
         }
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
-        return AXUIElementCreateApplication(pid)
-    }
-
-    private static func isSecureTextField(_ element: AXUIElement) -> Bool {
-        AXUIElementSetMessagingTimeout(element, queryTimeout)
-        let attributes = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
-        var values: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
-              let list = values as? [AnyObject] else { return false }
-        let secure = kAXSecureTextFieldSubrole as String
-        return list.contains { ($0 as? String) == secure }
+        guard let frontmostPID else { return nil }
+        return AXUIElementCreateApplication(frontmostPID)
     }
 
     private static func axElement(_ ref: CFTypeRef?) -> AXUIElement? {

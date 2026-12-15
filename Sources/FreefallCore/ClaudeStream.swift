@@ -13,12 +13,23 @@ public struct TurnResult: Sendable, Equatable {
     public var inputTokens: Int?
     public var outputTokens: Int?
     public var cacheReadTokens: Int?
-    /// e.g. "api_error", "interrupted", "completed".
+    public var cacheCreationTokens: Int?
+    /// e.g. "api_error", "interrupted", "completed" (the CLI), or `modelAPIErrorReason` /
+    /// `outputLimitReason` (`HTTPModelSession`).
     public var terminalReason: String?
+
+    /// `terminalReason` of a failed `HTTPModelSession` turn. Its `text` is already a complete message for
+    /// the user that names the provider; it is never a Claude Code sign-in problem. (The CLI reports its own
+    /// failures, sign-in included, as "api_error".)
+    public static let modelAPIErrorReason = "model_api_error"
+    /// `terminalReason` of a reply that stopped at the output limit in the middle of a line: that last
+    /// line is cut off and must not run.
+    public static let outputLimitReason = "max_tokens"
 
     public init(isError: Bool, subtype: String, text: String? = nil, durationMs: Int? = nil,
                 apiDurationMs: Int? = nil, costUSD: Double? = nil, inputTokens: Int? = nil,
-                outputTokens: Int? = nil, cacheReadTokens: Int? = nil, terminalReason: String? = nil) {
+                outputTokens: Int? = nil, cacheReadTokens: Int? = nil, cacheCreationTokens: Int? = nil,
+                terminalReason: String? = nil) {
         self.isError = isError
         self.subtype = subtype
         self.text = text
@@ -28,7 +39,15 @@ public struct TurnResult: Sendable, Equatable {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
         self.terminalReason = terminalReason
+    }
+
+    /// Roughly how big the conversation is after this turn: everything the model read (fresh, cached
+    /// and newly cached input) plus what it wrote. Nil when the CLI reported no usage.
+    public var conversationTokens: Int? {
+        let parts = [inputTokens, cacheReadTokens, cacheCreationTokens, outputTokens].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.reduce(0, +)
     }
 
     /// Best-effort detection of "you're not signed in" style failures.
@@ -36,7 +55,12 @@ public struct TurnResult: Sendable, Equatable {
         let t = (text ?? "").lowercased()
         return t.contains("not logged in") || t.contains("please run /login") || t.contains("/login")
             || t.contains("invalid api key") || t.contains("authentication") || t.contains("unauthorized")
-            || t.contains("oauth") || t.contains("credit balance") || t.contains("401")
+            || t.contains("oauth") || t.contains("credit balance") || Self.containsStatus401(t)
+    }
+
+    /// "401" as a whole number, not part of a longer one ("requested 140123 tokens").
+    private static func containsStatus401(_ text: String) -> Bool {
+        text.range(of: #"(?<![0-9])401(?![0-9])"#, options: .regularExpression) != nil
     }
 }
 
@@ -127,6 +151,7 @@ public enum ClaudeStreamDecoder {
                 inputTokens: intValue(usage?["input_tokens"]),
                 outputTokens: intValue(usage?["output_tokens"]),
                 cacheReadTokens: intValue(usage?["cache_read_input_tokens"]),
+                cacheCreationTokens: intValue(usage?["cache_creation_input_tokens"]),
                 terminalReason: obj["terminal_reason"] as? String
             ))
 
@@ -247,15 +272,29 @@ public struct ClaudeLaunchConfig: Sendable, Equatable {
 
     /// Environment for the child process: the user's environment minus variables that would make
     /// the CLI think it is nested inside another Claude Code session, plus a PATH that finds `claude`.
+    ///
+    /// A parent Claude Code session (or an app hosting one) sets many `CLAUDE_CODE_*` variables of
+    /// its own, so that prefix is dropped, except for the user's configuration: the API provider
+    /// (`CLAUDE_CODE_USE_BEDROCK` etc. — without it the CLI would quietly fall back to the first-party
+    /// API), credentials, client certificates and the non-essential-traffic switch.
     public static func sanitizedEnvironment(_ base: [String: String]) -> [String: String] {
         var env = base.filter { key, _ in
-            !(key == "CLAUDECODE" || key.hasPrefix("CLAUDE_CODE_") || key == "CLAUDE_PID"
-              || key.hasPrefix("CLAUDE_AGENT_SDK") || key == "CLAUDE_EFFORT")
+            if key.hasPrefix("CLAUDE_CODE_") { return isUserConfiguration(key) }
+            return !(key == "CLAUDECODE" || key == "CLAUDE_PID" || key.hasPrefix("CLAUDE_AGENT_SDK")
+                     || key == "CLAUDE_EFFORT")
         }
         let home = base["HOME"] ?? NSHomeDirectory()
         let extra = ["\(home)/.local/bin", "\(home)/.claude/local", "/opt/homebrew/bin", "/usr/local/bin"]
         let current = (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(separator: ":").map(String.init)
         env["PATH"] = (extra.filter { !current.contains($0) } + current).joined(separator: ":")
         return env
+    }
+
+    /// `CLAUDE_CODE_*` variables that are the user's own configuration rather than a parent session's.
+    static func isUserConfiguration(_ key: String) -> Bool {
+        // CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY, CLAUDE_CODE_SKIP_BEDROCK_AUTH…, CLAUDE_CODE_CLIENT_CERT/KEY…
+        ["CLAUDE_CODE_USE_", "CLAUDE_CODE_SKIP_", "CLAUDE_CODE_CLIENT_"].contains { key.hasPrefix($0) }
+            || ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"].contains(key)
     }
 }

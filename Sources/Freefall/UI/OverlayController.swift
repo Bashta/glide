@@ -7,7 +7,7 @@ import FreefallCore
 /// cursor badge, click ripples and the "working" edge glow.
 ///
 /// One borderless window per display. Each window hosts a container layer whose coordinate
-/// space *is* Quartz global (its bounds origin is the screen's Quartz origin on a flipped root),
+/// space *is* Quartz global (its bounds origin is the screen's Quartz origin inside a flipped layer),
 /// so every drawing is built directly in the contract's coordinates and simply appears on
 /// whichever displays it touches. Windows are ordered out whenever nothing is shown, and no
 /// animation runs while idle.
@@ -18,7 +18,6 @@ final class OverlayController: OverlayPresenting {
 
     private var annotationOrder: [UUID] = []
     private var annotations: [UUID: ResolvedAnnotation] = [:]
-    private var plans: [UUID: OverlayAnnotationPlan] = [:]
     /// Instantiated layer trees, one per overlay window that shows the annotation.
     private var annotationLayers: [UUID: [CALayer]] = [:]
 
@@ -53,7 +52,6 @@ final class OverlayController: OverlayPresenting {
         guard let plan = OverlayDrawing.plan(for: annotation) else { return id }
         annotationOrder.append(id)
         annotations[id] = annotation
-        plans[id] = plan
         updateWindowVisibility()
         attachLayers(for: id, plan: plan, animated: true)
         return id
@@ -62,7 +60,6 @@ final class OverlayController: OverlayPresenting {
     func removeAnnotation(_ id: UUID) {
         guard annotations.removeValue(forKey: id) != nil else { return }
         annotationOrder.removeAll { $0 == id }
-        plans[id] = nil
         fadeOutAndRemove(annotationLayers.removeValue(forKey: id) ?? [])
     }
 
@@ -70,7 +67,6 @@ final class OverlayController: OverlayPresenting {
         let layers = annotationOrder.flatMap { annotationLayers[$0] ?? [] }
         annotationOrder.removeAll()
         annotations.removeAll()
-        plans.removeAll()
         annotationLayers.removeAll()
         fadeOutAndRemove(layers)
     }
@@ -80,7 +76,7 @@ final class OverlayController: OverlayPresenting {
         withoutImplicitAnimations {
             for overlay in overlays where overlay.quartzFrame.intersects(plan.bounds) {
                 let layer = OverlayDrawing.makeLayer(for: plan, scale: overlay.scale, animated: animated)
-                overlay.annotationContainer.addSublayer(layer)
+                overlay.addDrawing(layer)
                 layers.append(layer)
             }
         }
@@ -90,6 +86,8 @@ final class OverlayController: OverlayPresenting {
     // MARK: - Agent cursor
 
     func moveAgentCursor(to point: CGPoint, duration: TimeInterval) {
+        // Before the real pointer moves (and clicks): lets the command panel step out of the way.
+        UIAgentPointer.postWillMove(to: point, duration: duration)
         let glide = reduceMotion ? 0 : max(0, duration)
         let wasShown = cursorShown
         cursorShown = true
@@ -135,7 +133,7 @@ final class OverlayController: OverlayPresenting {
         let rings = withoutImplicitAnimations {
             targets.map { overlay -> CALayer in
                 let ring = Self.makeRipple(at: point, scale: overlay.scale, fromScale: fromScale, duration: duration)
-                overlay.annotationContainer.addSublayer(ring)
+                overlay.addDrawing(ring)
                 return ring
             }
         }
@@ -261,7 +259,6 @@ final class OverlayController: OverlayPresenting {
         // Re-plan against the new screen layout (placement depends on visible frames).
         for id in annotationOrder {
             guard let annotation = annotations[id], let plan = OverlayDrawing.plan(for: annotation) else { continue }
-            plans[id] = plan
             attachLayers(for: id, plan: plan, animated: false)
         }
         if working {
@@ -346,7 +343,7 @@ private final class OverlayScreenLayers {
     let quartzFrame: CGRect
     let scale: CGFloat
     /// Sublayer coordinates in this container are Quartz global.
-    let annotationContainer = CALayer()
+    private let annotationContainer = CALayer()
     /// The agent cursor badge; its position is the pointer tip in Quartz global points.
     let cursor = CALayer()
     /// Fades the glow in and out.
@@ -372,37 +369,44 @@ private final class OverlayScreenLayers {
         window.setFrame(screen.frame, display: false)
         self.window = window
 
-        // Layer-hosting view with a flipped root, so local coordinates run top-left / y-down like Quartz.
+        // Layer-hosting view. The hosted root stays unflipped (whatever AppKit does with it); our own
+        // flipped child gives top-left / y-down local coordinates like Quartz.
         let root = CALayer()
-        root.isGeometryFlipped = true
         root.frame = CGRect(origin: .zero, size: size)
-        let host = OverlayHostView(frame: CGRect(origin: .zero, size: size))
+        let host = NSView(frame: CGRect(origin: .zero, size: size))
         host.layer = root
         host.wantsLayer = true
         window.contentView = host
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        withoutImplicitAnimations {
+            let flipped = CALayer()
+            flipped.isGeometryFlipped = true
+            flipped.frame = root.bounds
+            root.addSublayer(flipped)
 
-        glow.frame = root.bounds
-        glow.opacity = 0
-        glow.isHidden = true
-        glowBreath.frame = root.bounds
-        glow.addSublayer(glowBreath)
-        for edge in Self.edgeGradients(size: size) { glowBreath.addSublayer(edge) }
-        root.addSublayer(glow)
+            glow.frame = flipped.bounds
+            glow.opacity = 0
+            glow.isHidden = true
+            glowBreath.frame = flipped.bounds
+            glow.addSublayer(glowBreath)
+            for edge in Self.edgeGradients(size: size) { glowBreath.addSublayer(edge) }
+            flipped.addSublayer(glow)
 
-        // Bounds origin = the screen's Quartz origin, so sublayers use global coordinates directly.
-        annotationContainer.bounds = CGRect(origin: quartzFrame.origin, size: size)
-        annotationContainer.position = CGPoint(x: size.width / 2, y: size.height / 2)
-        root.addSublayer(annotationContainer)
+            // Bounds origin = the screen's Quartz origin, so sublayers use global coordinates directly.
+            annotationContainer.bounds = CGRect(origin: quartzFrame.origin, size: size)
+            annotationContainer.position = CGPoint(x: size.width / 2, y: size.height / 2)
+            flipped.addSublayer(annotationContainer)
 
-        cursor.bounds = .zero
-        cursor.isHidden = true
-        Self.buildCursorBadge(in: cursor, scale: scale)
-        annotationContainer.addSublayer(cursor)
+            cursor.bounds = .zero
+            cursor.isHidden = true
+            Self.buildCursorBadge(in: cursor, scale: scale)
+            annotationContainer.addSublayer(cursor)
+        }
+    }
 
-        CATransaction.commit()
+    /// Adds a drawing (in Quartz global coordinates) beneath the cursor badge.
+    func addDrawing(_ layer: CALayer) {
+        annotationContainer.insertSublayer(layer, below: cursor)
     }
 
     func setGlow(visible: Bool, breathing: Bool) {
@@ -458,7 +462,7 @@ private final class OverlayScreenLayers {
         ]
     }
 
-    /// An accent pointer whose tip is the layer's origin, with a "Claude" pill below-right.
+    /// An accent pointer whose tip is the layer's origin, with a "Freefall" pill below-right.
     private static func buildCursorBadge(in badge: CALayer, scale: CGFloat) {
         let pointer = CAShapeLayer()
         let path = CGMutablePath()
@@ -480,7 +484,7 @@ private final class OverlayScreenLayers {
         pointer.shadowOffset = CGSize(width: 0, height: 1)
         badge.addSublayer(pointer)
 
-        let text = "Claude"
+        let text = "Freefall" // the agent, whichever model drives it
         let size = OverlayDrawing.pillSize(for: text)
         let pill = CALayer()
         pill.frame = CGRect(x: 13, y: 18, width: size.width, height: size.height)
@@ -504,9 +508,4 @@ private final class OverlayWindow: NSWindow {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
-}
-
-/// Flipped so AppKit's idea of the hosted layer's orientation matches its geometryFlipped root.
-private final class OverlayHostView: NSView {
-    override var isFlipped: Bool { true }
 }

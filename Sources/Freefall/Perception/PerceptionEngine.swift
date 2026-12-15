@@ -120,6 +120,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         let sequence = issuedObservations
 
         let app = targetApplication()
+        if let app { yieldActivationIfFreefallIsActive(to: app) }
         let screens = NSScreen.screens
         let screenFrames = screens.map(ScreenGeometry.quartzFrame(of:))
         let cursor = CGEvent(source: nil)?.location ?? ScreenGeometry.quartzPoint(fromCocoa: NSEvent.mouseLocation)
@@ -197,6 +198,18 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             return last
         }
         return workspace.runningApplications.first { $0.bundleIdentifier == "com.apple.finder" }
+    }
+
+    /// Freefall can stay the active app after onboarding or Settings (`NSApp.activate()`), and then
+    /// the observation describes another app (see `targetApplication`) while `key` and `type` would
+    /// land in Freefall. Hand activation to the observed app so the keyboard goes where the model
+    /// looks. Asynchronous: it settles long before the model's first command can arrive.
+    private func yieldActivationIfFreefallIsActive(to app: NSRunningApplication) {
+        guard app.processIdentifier != ownPID, !app.isTerminated,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID else { return }
+        if app.isHidden { app.unhide() }
+        NSApplication.shared.yieldActivation(to: app)
+        app.activate()
     }
 
     /// The display holding the center of the focused window (else the one it overlaps most),
