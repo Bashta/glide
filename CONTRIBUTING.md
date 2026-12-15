@@ -113,4 +113,4 @@ Checklist:
 
 The version lives in three places: `scripts/build_app.sh` (`VERSION`), `Sources/Freefall/App/main.swift` (what `--version` prints) and `CHANGELOG.md`. Bump all three. Maintainers tag releases as `vX.Y.Z`.
 
-The OpenRouter preset sends `HTTP-Referer: https://github.com/freefall-app/freefall` (`Sources/FreefallCore/HTTPModelConfig.swift`, asserted in `HTTPModelOpenAITests.swift`). If the repository lives at another URL, change the header and its tests to match before a release.
+The OpenRouter preset sends `HTTP-Referer: https://github.com/kendrekaran/freefall` (`Sources/FreefallCore/HTTPModelConfig.swift`, asserted in `HTTPModelOpenAITests.swift`). If the repository lives at another URL, change the header and its tests to match before a release.

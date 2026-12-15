@@ -394,7 +394,7 @@ public struct ModelPreset: Sendable, Equatable, Identifiable {
         needsAPIKey: true, keyHelpURL: URL(string: "https://openrouter.ai/settings/keys"), apiKeyHeader: .bearer,
         textOnlyModels: ["deepseek/deepseek-v4.1-flash"],
         modelsURL: URL(string: "https://openrouter.ai/api/v1/models"),
-        extraHeaders: ["HTTP-Referer": "https://github.com/freefall-app/freefall", "X-Title": "Freefall"],
+        extraHeaders: ["HTTP-Referer": "https://github.com/kendrekaran/freefall", "X-Title": "Freefall"],
         setupNote: "One OpenRouter key reaches hundreds of models; type any model id from openrouter.ai/models.")
 
     public static let openai = ModelPreset(

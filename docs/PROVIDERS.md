@@ -80,7 +80,7 @@ Freefall looks for the binary in `~/.local/bin`, `~/.claude/local`, `/opt/homebr
 ### OpenRouter
 
 - Key: [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys).
-- Freefall uses OpenRouter's Anthropic-compatible Messages endpoint, `POST https://openrouter.ai/api/v1/messages`, with `Authorization: Bearer`. It also sends the optional attribution headers `HTTP-Referer: https://github.com/freefall-app/freefall` and `X-Title: Freefall`.
+- Freefall uses OpenRouter's Anthropic-compatible Messages endpoint, `POST https://openrouter.ai/api/v1/messages`, with `Authorization: Bearer`. It also sends the optional attribution headers `HTTP-Referer: https://github.com/kendrekaran/freefall` and `X-Title: Freefall`.
 - Model names include the vendor: `deepseek/deepseek-v4.1-flash`, `moonshotai/kimi-k3`, `openai/gpt-5.4-mini`, `anthropic/claude-haiku-5.5`. The full Freefall model id adds the preset in front, `openrouter/deepseek/deepseek-v4.1-flash`, for `--bench`, `--dry-run` and `--model`.
 - Models list: `GET https://openrouter.ai/api/v1/models` (public, no key needed).
 - OpenRouter routes your request to the model's vendor, so that vendor also receives the screen data.

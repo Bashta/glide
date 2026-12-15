@@ -134,14 +134,14 @@ final class HTTPModelOpenAIConfigTests: XCTestCase {
 
     func testExtraHeadersCantReplaceAuthOrContentHeaders() throws {
         var config = ModelPreset.openrouter.makeConfig(apiKey: key, systemPrompt: "S")
-        XCTAssertEqual(config.extraHeaders, ["HTTP-Referer": "https://github.com/freefall-app/freefall", "X-Title": "Freefall"])
+        XCTAssertEqual(config.extraHeaders, ["HTTP-Referer": "https://github.com/kendrekaran/freefall", "X-Title": "Freefall"])
         config.extraHeaders["Authorization"] = "Bearer other"
         config.extraHeaders["content-type"] = "text/plain"
         config.extraHeaders["X-Custom"] = "1"
         let request = try request(config)
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(key)")
         XCTAssertEqual(request.value(forHTTPHeaderField: "content-type"), "application/json")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "HTTP-Referer"), "https://github.com/freefall-app/freefall")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "HTTP-Referer"), "https://github.com/kendrekaran/freefall")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Title"), "Freefall")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Custom"), "1")
         XCTAssertNil(request.value(forHTTPHeaderField: "x-api-key"))
@@ -803,7 +803,7 @@ final class HTTPModelOpenAISessionTests: XCTestCase {
         XCTAssertEqual(request.header("authorization"), "Bearer \(Self.key)")
         XCTAssertNil(request.header("x-api-key"))
         XCTAssertEqual(request.header("X-Title"), "Freefall")
-        XCTAssertEqual(request.header("HTTP-Referer"), "https://github.com/freefall-app/freefall")
+        XCTAssertEqual(request.header("HTTP-Referer"), "https://github.com/kendrekaran/freefall")
     }
 
     func testReasoningEffortRejectionIsRetriedWithoutItAndRemembered() async throws {
