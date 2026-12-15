@@ -1,0 +1,512 @@
+import AppKit
+import Combine
+import QuartzCore
+import FreefallCore
+
+/// The transparent, click-through drawing layer above every app: annotations, the agent's
+/// cursor badge, click ripples and the "working" edge glow.
+///
+/// One borderless window per display. Each window hosts a container layer whose coordinate
+/// space *is* Quartz global (its bounds origin is the screen's Quartz origin on a flipped root),
+/// so every drawing is built directly in the contract's coordinates and simply appears on
+/// whichever displays it touches. Windows are ordered out whenever nothing is shown, and no
+/// animation runs while idle.
+@MainActor
+final class OverlayController: OverlayPresenting {
+    private var overlays: [OverlayScreenLayers] = []
+    private var windowsShown = false
+
+    private var annotationOrder: [UUID] = []
+    private var annotations: [UUID: ResolvedAnnotation] = [:]
+    private var plans: [UUID: OverlayAnnotationPlan] = [:]
+    /// Instantiated layer trees, one per overlay window that shows the annotation.
+    private var annotationLayers: [UUID: [CALayer]] = [:]
+
+    private var cursorShown = false
+    private var cursorHideTask: Task<Void, Never>?
+    private var working = false
+    /// Fade-outs and ripples still on screen; windows stay up until they finish.
+    private var transientCount = 0
+
+    private var screenChangeSubscription: AnyCancellable?
+
+    private static let cursorAutoHideDelay: TimeInterval = 3
+    private static let fadeOutDuration: CFTimeInterval = 0.15
+
+    init() {
+        rebuildWindows()
+        screenChangeSubscription = NotificationCenter.default
+            .publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.rebuildWindows() }
+            }
+    }
+
+    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    // MARK: - Annotations
+
+    @discardableResult
+    func showAnnotation(_ annotation: ResolvedAnnotation) -> UUID {
+        let id = UUID()
+        guard let plan = OverlayDrawing.plan(for: annotation) else { return id }
+        annotationOrder.append(id)
+        annotations[id] = annotation
+        plans[id] = plan
+        updateWindowVisibility()
+        attachLayers(for: id, plan: plan, animated: true)
+        return id
+    }
+
+    func removeAnnotation(_ id: UUID) {
+        guard annotations.removeValue(forKey: id) != nil else { return }
+        annotationOrder.removeAll { $0 == id }
+        plans[id] = nil
+        fadeOutAndRemove(annotationLayers.removeValue(forKey: id) ?? [])
+    }
+
+    func clearAnnotations() {
+        let layers = annotationOrder.flatMap { annotationLayers[$0] ?? [] }
+        annotationOrder.removeAll()
+        annotations.removeAll()
+        plans.removeAll()
+        annotationLayers.removeAll()
+        fadeOutAndRemove(layers)
+    }
+
+    private func attachLayers(for id: UUID, plan: OverlayAnnotationPlan, animated: Bool) {
+        var layers: [CALayer] = []
+        withoutImplicitAnimations {
+            for overlay in overlays where overlay.quartzFrame.intersects(plan.bounds) {
+                let layer = OverlayDrawing.makeLayer(for: plan, scale: overlay.scale, animated: animated)
+                overlay.annotationContainer.addSublayer(layer)
+                layers.append(layer)
+            }
+        }
+        annotationLayers[id] = layers
+    }
+
+    // MARK: - Agent cursor
+
+    func moveAgentCursor(to point: CGPoint, duration: TimeInterval) {
+        let glide = reduceMotion ? 0 : max(0, duration)
+        let wasShown = cursorShown
+        cursorShown = true
+        updateWindowVisibility()
+
+        withoutImplicitAnimations {
+            for overlay in overlays {
+                let badge = overlay.cursor
+                guard wasShown else {
+                    // Appearing (possibly mid fade-out): jump to the point and fade in.
+                    badge.removeAllAnimations()
+                    badge.position = point
+                    badge.opacity = 1
+                    badge.isHidden = false
+                    OverlayDrawing.fadeIn(badge, duration: 0.12, delay: 0, now: CACurrentMediaTime())
+                    continue
+                }
+                let from = badge.presentation()?.position ?? badge.position
+                badge.position = point
+                guard glide > 0 else {
+                    badge.removeAnimation(forKey: "move")
+                    continue
+                }
+                let move = CABasicAnimation(keyPath: "position")
+                move.fromValue = NSValue(point: from)
+                move.toValue = NSValue(point: point)
+                move.duration = glide
+                move.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                badge.add(move, forKey: "move")
+            }
+        }
+        scheduleCursorAutoHide(after: glide + Self.cursorAutoHideDelay)
+    }
+
+    func showClickRipple(at point: CGPoint) {
+        let targets = overlays.filter { $0.quartzFrame.insetBy(dx: -30, dy: -30).contains(point) }
+        guard !targets.isEmpty else { return }
+        transientCount += 1
+        updateWindowVisibility()
+
+        let duration: CFTimeInterval = 0.35
+        let fromScale: CGFloat = reduceMotion ? 1 : 0.3
+        let rings = withoutImplicitAnimations {
+            targets.map { overlay -> CALayer in
+                let ring = Self.makeRipple(at: point, scale: overlay.scale, fromScale: fromScale, duration: duration)
+                overlay.annotationContainer.addSublayer(ring)
+                return ring
+            }
+        }
+
+        afterDelay(duration) { [weak self] in
+            withoutImplicitAnimations { rings.forEach { $0.removeFromSuperlayer() } }
+            guard let self else { return }
+            self.transientCount -= 1
+            self.updateWindowVisibility()
+        }
+    }
+
+    /// An accent ring that expands from `fromScale` to full size while fading out.
+    private static func makeRipple(at point: CGPoint, scale: CGFloat, fromScale: CGFloat, duration: CFTimeInterval) -> CALayer {
+        let radius: CGFloat = 22
+        let ring = CAShapeLayer()
+        ring.bounds = CGRect(x: 0, y: 0, width: radius * 2, height: radius * 2)
+        ring.position = point
+        ring.path = CGPath(ellipseIn: ring.bounds.insetBy(dx: 1.5, dy: 1.5), transform: nil)
+        ring.fillColor = Brand.accentSoft.cgColor
+        ring.strokeColor = Brand.accent.cgColor
+        ring.lineWidth = 2
+        ring.contentsScale = scale
+        ring.opacity = 0
+
+        let grow = CABasicAnimation(keyPath: "transform.scale")
+        grow.fromValue = fromScale
+        grow.toValue = 1
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.9
+        fade.toValue = 0
+        let group = CAAnimationGroup()
+        group.animations = [grow, fade]
+        group.duration = duration
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        ring.add(group, forKey: "ripple")
+        return ring
+    }
+
+    func hideAgentCursor() {
+        cursorHideTask?.cancel()
+        cursorHideTask = nil
+        cursorShown = false
+        withoutImplicitAnimations {
+            for overlay in overlays {
+                overlay.cursor.removeAllAnimations()
+                overlay.cursor.isHidden = true
+            }
+        }
+        updateWindowVisibility()
+    }
+
+    private func scheduleCursorAutoHide(after delay: TimeInterval) {
+        cursorHideTask?.cancel()
+        cursorHideTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            self?.fadeOutCursor()
+        }
+    }
+
+    private func fadeOutCursor() {
+        guard cursorShown else { return }
+        cursorShown = false
+        transientCount += 1
+        withoutImplicitAnimations {
+            for overlay in overlays {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = overlay.cursor.presentation()?.opacity ?? 1
+                fade.toValue = 0
+                fade.duration = 0.2
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                overlay.cursor.opacity = 0
+                overlay.cursor.add(fade, forKey: "fadeOut")
+            }
+        }
+        afterDelay(0.2) { [weak self] in
+            guard let self else { return }
+            self.transientCount -= 1
+            // The cursor may have been shown again while fading.
+            if !self.cursorShown {
+                withoutImplicitAnimations { self.overlays.forEach { $0.cursor.isHidden = true } }
+            }
+            self.updateWindowVisibility()
+        }
+    }
+
+    // MARK: - Working glow
+
+    func setWorking(_ isWorking: Bool) {
+        guard isWorking != working else { return }
+        working = isWorking
+        if isWorking { updateWindowVisibility() }
+
+        let breathe = !reduceMotion
+        withoutImplicitAnimations {
+            for overlay in overlays { overlay.setGlow(visible: isWorking, breathing: breathe) }
+        }
+
+        guard !isWorking else { return }
+        transientCount += 1
+        afterDelay(OverlayScreenLayers.glowFadeDuration) { [weak self] in
+            guard let self else { return }
+            self.transientCount -= 1
+            if !self.working {
+                self.overlays.forEach { $0.stopGlowAnimations() }
+            }
+            self.updateWindowVisibility()
+        }
+    }
+
+    // MARK: - Windows
+
+    /// Recreates one overlay window per display, re-laying out every current annotation.
+    private func rebuildWindows() {
+        for overlay in overlays {
+            overlay.window.orderOut(nil)
+            overlay.window.close()
+        }
+        overlays = NSScreen.screens.map(OverlayScreenLayers.init(screen:))
+        windowsShown = false
+        annotationLayers.removeAll()
+
+        // Re-plan against the new screen layout (placement depends on visible frames).
+        for id in annotationOrder {
+            guard let annotation = annotations[id], let plan = OverlayDrawing.plan(for: annotation) else { continue }
+            plans[id] = plan
+            attachLayers(for: id, plan: plan, animated: false)
+        }
+        if working {
+            let breathe = !reduceMotion
+            withoutImplicitAnimations {
+                overlays.forEach { $0.setGlow(visible: true, breathing: breathe) }
+            }
+        }
+        // The cursor re-appears on the next move; a stale position on a changed layout is misleading.
+        cursorShown = false
+        cursorHideTask?.cancel()
+        cursorHideTask = nil
+        updateWindowVisibility()
+    }
+
+    private var hasContent: Bool {
+        !annotationOrder.isEmpty || cursorShown || working || transientCount > 0
+    }
+
+    private func updateWindowVisibility() {
+        let needed = hasContent
+        guard needed != windowsShown else { return }
+        windowsShown = needed
+        for overlay in overlays {
+            if needed { overlay.window.orderFrontRegardless() } else { overlay.window.orderOut(nil) }
+        }
+    }
+
+    private func fadeOutAndRemove(_ layers: [CALayer]) {
+        guard !layers.isEmpty else {
+            updateWindowVisibility()
+            return
+        }
+        transientCount += 1
+        withoutImplicitAnimations {
+            for layer in layers {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = layer.presentation()?.opacity ?? layer.opacity
+                fade.toValue = 0
+                fade.duration = Self.fadeOutDuration
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.opacity = 0
+                layer.add(fade, forKey: "fadeOut")
+            }
+        }
+        afterDelay(Self.fadeOutDuration) { [weak self] in
+            withoutImplicitAnimations { layers.forEach { $0.removeFromSuperlayer() } }
+            guard let self else { return }
+            self.transientCount -= 1
+            self.updateWindowVisibility()
+        }
+    }
+
+    /// Runs `body` on the main actor after `seconds` (used to finish fades/ripples).
+    private func afterDelay(_ seconds: CFTimeInterval, _ body: @escaping @MainActor () -> Void) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(seconds))
+            body()
+        }
+    }
+}
+
+/// Runs layer mutations with Core Animation's implicit actions disabled.
+@MainActor
+@discardableResult
+private func withoutImplicitAnimations<T>(_ body: () -> T) -> T {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    return body()
+}
+
+// MARK: - Per-screen window
+
+/// A click-through, screenshot-excluded window covering one display, plus its layers.
+@MainActor
+private final class OverlayScreenLayers {
+    static let glowFadeDuration: CFTimeInterval = 0.25
+
+    let window: NSWindow
+    /// The screen's frame in Quartz global points.
+    let quartzFrame: CGRect
+    let scale: CGFloat
+    /// Sublayer coordinates in this container are Quartz global.
+    let annotationContainer = CALayer()
+    /// The agent cursor badge; its position is the pointer tip in Quartz global points.
+    let cursor = CALayer()
+    /// Fades the glow in and out.
+    private let glow = CALayer()
+    /// Carries the slow breathing animation inside `glow`.
+    private let glowBreath = CALayer()
+
+    init(screen: NSScreen) {
+        quartzFrame = ScreenGeometry.quartzFrame(of: screen)
+        scale = screen.backingScaleFactor
+        let size = screen.frame.size
+
+        let window = OverlayWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = false
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.overlayWindow)))
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        window.sharingType = .none
+        window.animationBehavior = .none
+        window.setFrame(screen.frame, display: false)
+        self.window = window
+
+        // Layer-hosting view with a flipped root, so local coordinates run top-left / y-down like Quartz.
+        let root = CALayer()
+        root.isGeometryFlipped = true
+        root.frame = CGRect(origin: .zero, size: size)
+        let host = OverlayHostView(frame: CGRect(origin: .zero, size: size))
+        host.layer = root
+        host.wantsLayer = true
+        window.contentView = host
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        glow.frame = root.bounds
+        glow.opacity = 0
+        glow.isHidden = true
+        glowBreath.frame = root.bounds
+        glow.addSublayer(glowBreath)
+        for edge in Self.edgeGradients(size: size) { glowBreath.addSublayer(edge) }
+        root.addSublayer(glow)
+
+        // Bounds origin = the screen's Quartz origin, so sublayers use global coordinates directly.
+        annotationContainer.bounds = CGRect(origin: quartzFrame.origin, size: size)
+        annotationContainer.position = CGPoint(x: size.width / 2, y: size.height / 2)
+        root.addSublayer(annotationContainer)
+
+        cursor.bounds = .zero
+        cursor.isHidden = true
+        Self.buildCursorBadge(in: cursor, scale: scale)
+        annotationContainer.addSublayer(cursor)
+
+        CATransaction.commit()
+    }
+
+    func setGlow(visible: Bool, breathing: Bool) {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = glow.presentation()?.opacity ?? glow.opacity
+        fade.toValue = visible ? 1 : 0
+        fade.duration = Self.glowFadeDuration
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        glow.opacity = visible ? 1 : 0
+        glow.add(fade, forKey: "fade")
+        guard visible else { return }
+        glow.isHidden = false
+        if breathing, glowBreath.animation(forKey: "breathe") == nil {
+            let breathe = CABasicAnimation(keyPath: "opacity")
+            breathe.fromValue = 1
+            breathe.toValue = 0.45
+            breathe.duration = 1.8
+            breathe.autoreverses = true
+            breathe.repeatCount = .infinity
+            breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            glowBreath.add(breathe, forKey: "breathe")
+        }
+    }
+
+    /// Removes the infinite breathing animation once the glow has faded out (keeps idle CPU at zero).
+    func stopGlowAnimations() {
+        withoutImplicitAnimations {
+            glowBreath.removeAllAnimations()
+            glow.removeAllAnimations()
+            glow.isHidden = true
+        }
+    }
+
+    /// Four thin edge gradients. Each straddles its edge with a symmetric clear → accent → clear
+    /// ramp, so the visible half fades inward regardless of the gradient's unit-space orientation.
+    private static func edgeGradients(size: CGSize) -> [CALayer] {
+        let thickness: CGFloat = 14
+        let colors = [NSColor.clear.cgColor, Brand.accent.withAlphaComponent(0.5).cgColor, NSColor.clear.cgColor]
+        func gradient(_ frame: CGRect, vertical: Bool) -> CAGradientLayer {
+            let layer = CAGradientLayer()
+            layer.frame = frame
+            layer.colors = colors
+            layer.locations = [0, 0.5, 1]
+            layer.startPoint = vertical ? CGPoint(x: 0.5, y: 0) : CGPoint(x: 0, y: 0.5)
+            layer.endPoint = vertical ? CGPoint(x: 0.5, y: 1) : CGPoint(x: 1, y: 0.5)
+            return layer
+        }
+        return [
+            gradient(CGRect(x: 0, y: -thickness, width: size.width, height: thickness * 2), vertical: true),
+            gradient(CGRect(x: 0, y: size.height - thickness, width: size.width, height: thickness * 2), vertical: true),
+            gradient(CGRect(x: -thickness, y: 0, width: thickness * 2, height: size.height), vertical: false),
+            gradient(CGRect(x: size.width - thickness, y: 0, width: thickness * 2, height: size.height), vertical: false),
+        ]
+    }
+
+    /// An accent pointer whose tip is the layer's origin, with a "Claude" pill below-right.
+    private static func buildCursorBadge(in badge: CALayer, scale: CGFloat) {
+        let pointer = CAShapeLayer()
+        let path = CGMutablePath()
+        path.addLines(between: [
+            CGPoint(x: 0, y: 0), CGPoint(x: 0, y: 17), CGPoint(x: 4.6, y: 13),
+            CGPoint(x: 7.6, y: 19.6), CGPoint(x: 10.2, y: 18.5), CGPoint(x: 7.2, y: 12), CGPoint(x: 13, y: 12),
+        ])
+        path.closeSubpath()
+        pointer.path = path
+        pointer.fillColor = Brand.accent.cgColor
+        pointer.strokeColor = NSColor.white.cgColor
+        pointer.lineWidth = 1.25
+        pointer.lineJoin = .round
+        pointer.contentsScale = scale
+        pointer.shadowPath = path
+        pointer.shadowColor = NSColor.black.cgColor
+        pointer.shadowOpacity = 0.3
+        pointer.shadowRadius = 1.5
+        pointer.shadowOffset = CGSize(width: 0, height: 1)
+        badge.addSublayer(pointer)
+
+        let text = "Claude"
+        let size = OverlayDrawing.pillSize(for: text)
+        let pill = CALayer()
+        pill.frame = CGRect(x: 13, y: 18, width: size.width, height: size.height)
+        pill.backgroundColor = Brand.accent.cgColor
+        pill.cornerRadius = size.height / 2
+        pill.borderColor = NSColor.white.withAlphaComponent(0.85).cgColor
+        pill.borderWidth = 1
+        let font = OverlayDrawing.labelFont
+        let lineHeight = ceil(font.ascender - font.descender + font.leading)
+        let label = OverlayDrawing.textLayer(text, font: font, color: OverlayDrawing.legibleTextColor(on: Brand.accent),
+                                             wrapped: false, scale: scale)
+        label.alignmentMode = .center
+        label.frame = CGRect(x: 0, y: (size.height - lineHeight) / 2, width: size.width, height: lineHeight)
+        pill.addSublayer(label)
+        badge.addSublayer(pill)
+    }
+}
+
+/// Never constrained to the visible area (it must cover the menu bar and Dock), never key.
+private final class OverlayWindow: NSWindow {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+/// Flipped so AppKit's idea of the hosted layer's orientation matches its geometryFlipped root.
+private final class OverlayHostView: NSView {
+    override var isFlipped: Bool { true }
+}

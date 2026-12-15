@@ -1,0 +1,648 @@
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import FreefallCore
+import os
+
+/// A cancellation signal that blocking AX work can poll from any thread.
+final class PerceptionCancelFlag: Sendable {
+    private let state = OSAllocatedUnfairLock(initialState: false)
+
+    var isCancelled: Bool { state.withLock { $0 } }
+
+    func cancel() { state.withLock { $0 = true } }
+}
+
+/// The target app's top-level AX state. Read first (two round trips) so the engine can pick
+/// the display and start a screenshot before the full traversal.
+struct PerceptionAXAppState: @unchecked Sendable {
+    var pid: pid_t
+    /// False when the app did not answer in time (hung or busy); nothing else is filled in then.
+    var responsive = true
+    var focusedWindow: AXUIElement?
+    /// The focused window's standard batch, reused as the traversal's first node.
+    var focusedWindowNode: PerceptionAXNode?
+    var windowTitle: String?
+    var windowFrame: CGRect?
+    /// Other windows, front to back, that may be dialogs or panels.
+    var otherWindows: [AXUIElement] = []
+    var menuBar: AXUIElement?
+    var focusedElement: AXUIElement?
+    /// Application children that are neither windows nor the menu bar (open context menus).
+    var looseChildren: [AXUIElement] = []
+
+    init(pid: pid_t) {
+        self.pid = pid
+    }
+}
+
+/// One element chosen for the observation, with its live AX handle.
+struct PerceptionAXElement {
+    var info: UIElementInfo
+    var element: AXUIElement
+}
+
+/// The element list of one observation, already in id order.
+struct PerceptionAXResult: @unchecked Sendable {
+    var elements: [PerceptionAXElement] = []
+    var truncated = false
+}
+
+/// Owns all Accessibility IPC on one serial queue: blocking AX calls never run on the main
+/// thread or occupy Swift's cooperative pool, and traversals never overlap.
+final class PerceptionAXWorker: @unchecked Sendable {
+    /// How long to let a Chromium/Electron app build its tree after web accessibility is first switched on.
+    private static let enableSettleSeconds: TimeInterval = 0.06
+
+    private static let chromiumBundlePrefixes = [
+        "com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser.",
+        "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "org.chromium.Chromium",
+    ]
+
+    private let queue = DispatchQueue(label: "app.freefall.perception.ax", qos: .userInteractive)
+    /// Pids whose web accessibility has been requested. Only touched on `queue`.
+    private var preparedPIDs = Set<pid_t>()
+
+    /// Switches on web-content accessibility for `pid` (once per process), in the background.
+    func prepare(pid: pid_t, bundleID: String?) {
+        queue.async { _ = self.prepareOnQueue(pid: pid, bundleID: bundleID) }
+    }
+
+    /// Forgets a terminated process so a reused pid gets prepared again.
+    func forget(pid: pid_t) {
+        queue.async { self.preparedPIDs.remove(pid) }
+    }
+
+    func readApp(pid: pid_t, bundleID: String?) async -> PerceptionAXAppState {
+        await perform { worker in worker.readAppOnQueue(pid: pid, bundleID: bundleID) }
+    }
+
+    func traverse(_ state: PerceptionAXAppState, display: CGRect, screens: [CGRect],
+                  deadline: UInt64, cancel: PerceptionCancelFlag) async -> PerceptionAXResult {
+        await perform { _ in
+            PerceptionAXTraversal(state: state, display: display, screens: screens,
+                                  deadline: deadline, cancel: cancel).run()
+        }
+    }
+
+    private func perform<T: Sendable>(_ work: @escaping @Sendable (PerceptionAXWorker) -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: work(self)) }
+        }
+    }
+
+    /// Returns true if an attribute was newly set successfully (the app is building its web tree now).
+    private func prepareOnQueue(pid: pid_t, bundleID: String?) -> Bool {
+        guard preparedPIDs.insert(pid).inserted else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        // Electron and Chromium expose web content only on request; harmless elsewhere.
+        let manual = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        var enhanced: AXError?
+        if let bundleID, Self.chromiumBundlePrefixes.contains(where: { bundleID.hasPrefix($0) }) {
+            enhanced = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+        if manual == .cannotComplete, enhanced == nil || enhanced == .cannotComplete {
+            // Still launching or busy: try again on the next observation.
+            preparedPIDs.remove(pid)
+            return false
+        }
+        return manual == .success || enhanced == .success
+    }
+
+    private func readAppOnQueue(pid: pid_t, bundleID: String?) -> PerceptionAXAppState {
+        if prepareOnQueue(pid: pid, bundleID: bundleID) {
+            Thread.sleep(forTimeInterval: Self.enableSettleSeconds)
+        }
+        var state = PerceptionAXAppState(pid: pid)
+        let app = AXUIElementCreateApplication(pid)
+        let (values, error) = PerceptionAX.copyValues(app, PerceptionAX.appAttributeNames as CFArray)
+        guard error == .success else {
+            state.responsive = error != .cannotComplete
+            return state
+        }
+        func slot(_ slot: PerceptionAX.AppSlot) -> CFTypeRef? {
+            slot.rawValue < values.count ? values[slot.rawValue] : nil
+        }
+        let windows = PerceptionAX.elements(slot(.windows))
+        let menuBar = PerceptionAX.element(slot(.menuBar))
+        state.menuBar = menuBar
+        state.focusedElement = PerceptionAX.element(slot(.focusedElement))
+
+        let focusedWindow = PerceptionAX.element(slot(.focusedWindow))
+            ?? PerceptionAX.element(slot(.mainWindow))
+            ?? firstVisibleWindow(windows)
+        if let focusedWindow {
+            let (node, readError) = PerceptionAX.readNode(focusedWindow, attributes: PerceptionAX.nodeAttributeNames as CFArray)
+            if readError == .cannotComplete {
+                state.responsive = false
+                return state
+            }
+            state.focusedWindow = focusedWindow
+            state.focusedWindowNode = node
+            state.windowFrame = node?.usableFrame
+            if let title = node?.title {
+                let cleaned = PerceptionAX.clean(title, max: 200)
+                state.windowTitle = cleaned.isEmpty ? nil : cleaned
+            }
+        }
+        state.otherWindows = Array(windows.lazy.filter { window in
+            focusedWindow.map { !CFEqual($0, window) } ?? true
+        }.prefix(8))
+        state.looseChildren = Array(PerceptionAX.elements(slot(.children)).lazy.filter { child in
+            !windows.contains { CFEqual($0, child) }
+                && !(menuBar.map { CFEqual($0, child) } ?? false)
+                && !(focusedWindow.map { CFEqual($0, child) } ?? false)
+        }.prefix(4))
+        return state
+    }
+
+    /// Fallback root when the app reports no focused or main window: its frontmost window
+    /// that isn't minimized (a minimized window still reports its old frame).
+    private func firstVisibleWindow(_ windows: [AXUIElement]) -> AXUIElement? {
+        for window in windows.prefix(3) {
+            var minimized: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &minimized)
+            if error == .cannotComplete { return nil }
+            if PerceptionAX.bool(minimized) != true { return window }
+        }
+        return nil
+    }
+}
+
+/// Breadth-first walk of the target app's AX tree under a depth limit, a visit cap and a
+/// time budget, followed by prioritization and reading-order id assignment.
+/// Single use; runs on the AX queue only.
+private final class PerceptionAXTraversal {
+    private static let maxDepth = 30
+    private static let maxVisits = 4000
+    private static let maxQueued = 12_000
+    private static let maxElements = 220
+    private static let maxStaticTexts = 80
+    private static let maxOpenMenuItems = 150
+    /// Children counts above this make tables/lists ask for their visible children only.
+    private static let largeContainerThreshold = 40
+    /// A queued-behind traversal still gets this much time.
+    private static let minimumBudgetNanos: UInt64 = 50_000_000
+    /// A row/heading waiting for a label accepts text from descendants at most this deep below it.
+    private static let maxLabelOwnerDistance = 3
+    /// Rows are grouped into one reading line when their centers are this close vertically.
+    private static let lineTolerance: CGFloat = 8
+
+    private enum Context { case window, menuBar, menu }
+
+    private enum Filter {
+        case none
+        /// Children of menu openers: only an open menu or list counts.
+        case menusOnly
+        /// Secondary windows: only sheets, dialogs, panels and popovers count.
+        case auxiliaryWindow
+    }
+
+    private enum Tier: Int { case interactive, structure, text }
+
+    private struct Item {
+        var element: AXUIElement
+        var preread: PerceptionAXNode?
+        var depth: Int
+        /// Visible region inherited from ancestors (window ∩ display ∩ scroll viewports).
+        var clip: CGRect
+        /// Region for floating elements (menus, sheets) below this root.
+        var rootBounds: CGRect
+        /// Nearest ancestor label, for skipping texts that only repeat it.
+        var parentLabel: String
+        /// Candidate index of a row/heading still looking for its label.
+        var labelOwner: Int?
+        var ownerDistance: Int
+        var context: Context
+        var filter: Filter
+    }
+
+    private struct Candidate {
+        var element: AXUIElement
+        var role: String
+        var subrole: String?
+        var label: String
+        var value: String?
+        /// The visible part of the element's frame.
+        var frame: CGRect
+        var enabled: Bool
+        var focused: Bool
+        var selected: Bool
+        var isMenuBarItem: Bool
+        var inOpenMenu: Bool
+        var tier: Tier
+        var needsLabel: Bool
+    }
+
+    /// AX elements compared by identity (CFEqual), for cycle and duplicate protection.
+    private struct ElementKey: Hashable {
+        let element: AXUIElement
+
+        static func == (lhs: ElementKey, rhs: ElementKey) -> Bool { CFEqual(lhs.element, rhs.element) }
+        func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
+    }
+
+    private struct DedupeKey: Hashable {
+        let label: String
+        let x: Int, y: Int, width: Int, height: Int
+    }
+
+    private let state: PerceptionAXAppState
+    private let display: CGRect
+    private let screensUnion: CGRect
+    private let deadline: UInt64
+    private let cancel: PerceptionCancelFlag
+    private let nodeAttributes = PerceptionAX.nodeAttributeNames as CFArray
+    private let labelAttributes = PerceptionAX.labelAttributeNames as CFArray
+
+    private var queue: [Item] = []
+    private var head = 0
+    private var seen = Set<ElementKey>()
+    private var candidates: [Candidate] = []
+    private var visits = 0
+    private var timeouts = 0
+    private var truncated = false
+    private var sawFocusedElement = false
+
+    init(state: PerceptionAXAppState, display: CGRect, screens: [CGRect], deadline: UInt64, cancel: PerceptionCancelFlag) {
+        self.state = state
+        self.display = display
+        self.screensUnion = screens.reduce(display) { $0.union($1) }
+        self.deadline = max(deadline, DispatchTime.now().uptimeNanoseconds + Self.minimumBudgetNanos)
+        self.cancel = cancel
+    }
+
+    func run() -> PerceptionAXResult {
+        seedRoots()
+        walk()
+        addFocusedElementIfMissed()
+        return finish()
+    }
+
+    // MARK: - Walk
+
+    private var budgetExhausted: Bool {
+        visits >= Self.maxVisits || DispatchTime.now().uptimeNanoseconds >= deadline || cancel.isCancelled
+    }
+
+    /// Open menus first (they are modal), then the menu bar, the focused window and any dialogs.
+    private func seedRoots() {
+        for child in state.looseChildren {
+            enqueue(child, depth: 0, clip: screensUnion, rootBounds: screensUnion, context: .menu, filter: .menusOnly)
+        }
+        if let menuBar = state.menuBar {
+            enqueue(menuBar, depth: 0, clip: screensUnion, rootBounds: screensUnion, context: .menuBar)
+        }
+        if let window = state.focusedWindow {
+            enqueue(window, preread: state.focusedWindowNode, depth: 0, clip: display, rootBounds: display, context: .window)
+        }
+        for window in state.otherWindows {
+            enqueue(window, depth: 0, clip: screensUnion, rootBounds: screensUnion, context: .window, filter: .auxiliaryWindow)
+        }
+    }
+
+    private func enqueue(_ element: AXUIElement, preread: PerceptionAXNode? = nil, depth: Int, clip: CGRect,
+                         rootBounds: CGRect, parentLabel: String = "", labelOwner: Int? = nil,
+                         ownerDistance: Int = 0, context: Context, filter: Filter = .none) {
+        guard queue.count - head < Self.maxQueued else {
+            truncated = true
+            return
+        }
+        guard seen.insert(ElementKey(element: element)).inserted else { return }
+        queue.append(Item(element: element, preread: preread, depth: depth, clip: clip, rootBounds: rootBounds,
+                          parentLabel: parentLabel, labelOwner: labelOwner, ownerDistance: ownerDistance,
+                          context: context, filter: filter))
+    }
+
+    private func walk() {
+        while head < queue.count {
+            if budgetExhausted {
+                truncated = true
+                break
+            }
+            let item = queue[head]
+            head += 1
+            let node: PerceptionAXNode
+            if let preread = item.preread {
+                node = preread
+            } else {
+                let (read, error) = PerceptionAX.readNode(item.element, attributes: nodeAttributes)
+                visits += 1
+                if error == .cannotComplete {
+                    // Repeated timeouts mean the app stopped answering; don't burn the budget on it.
+                    timeouts += 1
+                    if timeouts >= 3 {
+                        truncated = true
+                        break
+                    }
+                    continue
+                }
+                guard let read else { continue }
+                node = read
+            }
+            process(item, node)
+        }
+    }
+
+    private func isFocused(_ element: AXUIElement, _ node: PerceptionAXNode) -> Bool {
+        if let focused = state.focusedElement { return CFEqual(focused, element) }
+        return node.focused
+    }
+
+    private func process(_ item: Item, _ node: PerceptionAXNode) {
+        let role = node.role
+        switch item.filter {
+        case .none:
+            break
+        case .menusOnly:
+            guard role == "AXMenu" || role == "AXList" else { return }
+        case .auxiliaryWindow:
+            guard PerceptionAX.isAuxiliaryWindow(role: role, subrole: node.subrole) else { return }
+        }
+
+        let focused = isFocused(item.element, node)
+        if focused { sawFocusedElement = true }
+
+        // Visibility. Anything with an area outside its clip is scrolled out or off screen:
+        // skip it and its whole subtree. Zero-size containers are still walked.
+        let floats = PerceptionAX.floatingRoles.contains(role)
+        var visibleFrame: CGRect?
+        var childClip = item.clip
+        if let frame = node.usableFrame {
+            let visible = frame.intersection(floats ? item.rootBounds : item.clip)
+            guard !visible.isNull, visible.width >= 1, visible.height >= 1 else { return }
+            visibleFrame = visible
+            if floats {
+                childClip = visible
+            } else if PerceptionAX.clippingRoles.contains(role) {
+                childClip = item.clip.intersection(frame)
+            }
+        } else if role == "AXMenu" || item.filter == .menusOnly {
+            // A closed menu (or a combo box's hidden list) has no frame; its items are stale.
+            return
+        }
+
+        let ownLabel = PerceptionAX.label(of: node)
+        let inMenu = item.context == .menu
+        var descend = !PerceptionAX.leafRoles.contains(role)
+        var childFilter = Filter.none
+        var newOwner: Int?
+
+        if role == "AXStaticText" {
+            handleText(item, node, visibleFrame: visibleFrame, focused: focused)
+            return
+        } else if PerceptionAX.isInteractive(role: role, subrole: node.subrole) {
+            guard let frame = visibleFrame else { return }
+            let isMenuEntry = role == "AXMenuItem" || role == "AXMenuBarItem"
+            if isMenuEntry, ownLabel.isEmpty, node.children.isEmpty { return } // separator
+            // Name cells of Finder-style rows are text fields; their text labels the row instead.
+            if role == "AXTextField", !focused, let owner = item.labelOwner, candidates[owner].label.isEmpty,
+               let value = node.value.map({ PerceptionAX.clean($0) }), PerceptionAX.isMeaningful(value) {
+                candidates[owner].label = value
+                return
+            }
+            var label = ownLabel
+            if label.isEmpty, PerceptionAX.childLabelRoles.contains(role) {
+                label = labelFromChildren(node.children)
+            }
+            add(Candidate(element: item.element, role: role, subrole: node.subrole, label: label,
+                          value: PerceptionAX.valueRoles.contains(role) ? node.value : nil,
+                          frame: frame, enabled: node.enabled, focused: focused, selected: node.selected,
+                          isMenuBarItem: item.context == .menuBar && role == "AXMenuBarItem",
+                          inOpenMenu: inMenu, tier: .interactive, needsLabel: false))
+            switch role {
+            case "AXMenuBarItem", "AXMenuItem":
+                // Only a selected (highlighted) entry has its menu or submenu open.
+                descend = node.selected
+                childFilter = .menusOnly
+            case "AXPopUpButton", "AXMenuButton", "AXComboBox":
+                descend = true
+                childFilter = .menusOnly
+            default:
+                descend = false
+            }
+        } else {
+            switch role {
+            case "AXRow", "AXHeading":
+                if let frame = visibleFrame {
+                    let index = add(Candidate(element: item.element, role: role, subrole: node.subrole,
+                                              label: ownLabel, value: nil, frame: frame, enabled: node.enabled,
+                                              focused: focused, selected: node.selected, isMenuBarItem: false,
+                                              inOpenMenu: inMenu, tier: .structure, needsLabel: ownLabel.isEmpty))
+                    if ownLabel.isEmpty { newOwner = index }
+                }
+            case "AXCell":
+                var text = ownLabel
+                if text.isEmpty, let value = node.value { text = PerceptionAX.clean(value) }
+                if PerceptionAX.isMeaningful(text) {
+                    if let owner = item.labelOwner, candidates[owner].label.isEmpty {
+                        candidates[owner].label = text
+                    } else if let frame = visibleFrame, !isDuplicate(text, item) {
+                        add(Candidate(element: item.element, role: role, subrole: node.subrole, label: text,
+                                      value: nil, frame: frame, enabled: node.enabled, focused: focused,
+                                      selected: node.selected, isMenuBarItem: false, inOpenMenu: inMenu,
+                                      tier: .structure, needsLabel: false))
+                    }
+                }
+            case "AXImage":
+                if let frame = visibleFrame, PerceptionAX.isMeaningful(ownLabel), !isDuplicate(ownLabel, item) {
+                    add(Candidate(element: item.element, role: role, subrole: node.subrole, label: ownLabel,
+                                  value: nil, frame: frame, enabled: node.enabled, focused: focused,
+                                  selected: node.selected, isMenuBarItem: false, inOpenMenu: inMenu,
+                                  tier: .structure, needsLabel: false))
+                }
+            default:
+                break
+            }
+        }
+
+        guard descend, item.depth < Self.maxDepth, !node.children.isEmpty else { return }
+        var children = node.children
+        if children.count > Self.largeContainerThreshold,
+           let attribute = PerceptionAX.visibleChildrenAttribute(for: role) {
+            let visible = PerceptionAX.copyElements(item.element, attribute: attribute)
+            visits += 1
+            if !visible.isEmpty { children = visible }
+        }
+        let owner: Int?
+        let distance: Int
+        if let newOwner {
+            owner = newOwner
+            distance = 0
+        } else if let inherited = item.labelOwner, item.ownerDistance < Self.maxLabelOwnerDistance {
+            owner = inherited
+            distance = item.ownerDistance + 1
+        } else {
+            owner = nil
+            distance = 0
+        }
+        let context: Context = role == "AXMenu" ? .menu : (role == "AXMenuBar" ? .menuBar : item.context)
+        let parentLabel = ownLabel.isEmpty ? item.parentLabel : ownLabel
+        for child in children {
+            enqueue(child, depth: item.depth + 1, clip: childClip, rootBounds: item.rootBounds,
+                    parentLabel: parentLabel, labelOwner: owner, ownerDistance: distance,
+                    context: context, filter: childFilter)
+        }
+    }
+
+    private func handleText(_ item: Item, _ node: PerceptionAXNode, visibleFrame: CGRect?, focused: Bool) {
+        let text = PerceptionAX.clean(node.value ?? node.title ?? node.detail ?? "")
+        guard PerceptionAX.isMeaningful(text) else { return }
+        if let owner = item.labelOwner, candidates[owner].label.isEmpty {
+            candidates[owner].label = text
+            return
+        }
+        guard let frame = visibleFrame, !isDuplicate(text, item) else { return }
+        add(Candidate(element: item.element, role: node.role, subrole: node.subrole, label: text, value: nil,
+                      frame: frame, enabled: node.enabled, focused: focused, selected: node.selected,
+                      isMenuBarItem: false, inOpenMenu: item.context == .menu, tier: .text, needsLabel: false))
+    }
+
+    /// Repeats the nearest labeled ancestor, or the row/heading this text belongs to.
+    private func isDuplicate(_ text: String, _ item: Item) -> Bool {
+        if PerceptionAX.isDuplicate(text, of: item.parentLabel) { return true }
+        if let owner = item.labelOwner { return PerceptionAX.isDuplicate(text, of: candidates[owner].label) }
+        return false
+    }
+
+    /// First child text (or image description) of an unlabeled control, at most two levels down.
+    private func labelFromChildren(_ children: [AXUIElement]) -> String {
+        var level = Array(children.prefix(4))
+        var reads = 0
+        for _ in 0..<2 where !level.isEmpty {
+            var next: [AXUIElement] = []
+            for child in level {
+                guard reads < 6, !budgetExhausted else { return "" }
+                reads += 1
+                visits += 1
+                let (values, error) = PerceptionAX.copyValues(child, labelAttributes)
+                guard error == .success else { continue }
+                func slot(_ slot: PerceptionAX.LabelSlot) -> CFTypeRef? {
+                    slot.rawValue < values.count ? values[slot.rawValue] : nil
+                }
+                let role = PerceptionAX.string(slot(.role), limit: 64) ?? ""
+                let text: String?
+                switch role {
+                case "AXStaticText":
+                    text = PerceptionAX.valueText(slot(.value), limit: 400)
+                        ?? PerceptionAX.string(slot(.title)) ?? PerceptionAX.string(slot(.detail))
+                case "AXImage":
+                    text = PerceptionAX.string(slot(.detail)) ?? PerceptionAX.string(slot(.title))
+                default:
+                    text = PerceptionAX.string(slot(.title)) ?? PerceptionAX.string(slot(.detail))
+                }
+                if let text {
+                    let cleaned = PerceptionAX.clean(text)
+                    if PerceptionAX.isMeaningful(cleaned) { return cleaned }
+                }
+                next.append(contentsOf: PerceptionAX.elements(slot(.children)).prefix(3))
+            }
+            level = next
+        }
+        return ""
+    }
+
+    /// The focused control matters most; if the budget ran out before reaching it, read it directly.
+    private func addFocusedElementIfMissed() {
+        guard !sawFocusedElement, let element = state.focusedElement, !cancel.isCancelled else { return }
+        let (node, _) = PerceptionAX.readNode(element, attributes: nodeAttributes)
+        guard let node, PerceptionAX.isInteractive(role: node.role, subrole: node.subrole),
+              let frame = node.usableFrame else { return }
+        let visible = frame.intersection(state.windowFrame?.intersection(screensUnion) ?? screensUnion)
+        guard !visible.isNull, visible.width >= 1, visible.height >= 1 else { return }
+        add(Candidate(element: element, role: node.role, subrole: node.subrole, label: PerceptionAX.label(of: node),
+                      value: PerceptionAX.valueRoles.contains(node.role) ? node.value : nil, frame: visible,
+                      enabled: node.enabled, focused: true, selected: node.selected, isMenuBarItem: false,
+                      inOpenMenu: false, tier: .interactive, needsLabel: false))
+    }
+
+    @discardableResult
+    private func add(_ candidate: Candidate) -> Int {
+        candidates.append(candidate)
+        return candidates.count - 1
+    }
+
+    // MARK: - Selection and ordering
+
+    private func finish() -> PerceptionAXResult {
+        // A row or heading that never found any text tells the model nothing.
+        let pool = candidates.filter { !($0.needsLabel && $0.label.isEmpty) }
+
+        let menuBar = pool.filter(\.isMenuBarItem).sorted { $0.frame.minX < $1.frame.minX }
+        var openMenu = Self.readingOrder(pool.filter { $0.inOpenMenu && !$0.isMenuBarItem })
+        if openMenu.count > Self.maxOpenMenuItems {
+            openMenu.removeSubrange(Self.maxOpenMenuItems...)
+            truncated = true
+        }
+        let rest = Self.readingOrder(pool.filter { !$0.inOpenMenu && !$0.isMenuBarItem })
+
+        // Fill the remaining budget by priority: focused, interactive, structure, then a few texts.
+        var budget = max(0, Self.maxElements - menuBar.count - openMenu.count)
+        var chosen = [Bool](repeating: false, count: rest.count)
+        var dedupe = Set<DedupeKey>()
+        var staticTexts = 0
+        let passes: [(Candidate) -> Bool] = [
+            { $0.focused },
+            { $0.tier == .interactive },
+            { $0.tier == .structure },
+            { $0.tier == .text },
+        ]
+        selection: for pass in passes {
+            for index in rest.indices where !chosen[index] && pass(rest[index]) {
+                let candidate = rest[index]
+                guard budget > 0 else {
+                    truncated = true
+                    break selection
+                }
+                if candidate.tier == .text, !candidate.focused {
+                    guard staticTexts < Self.maxStaticTexts else {
+                        truncated = true
+                        break selection
+                    }
+                }
+                let key = DedupeKey(label: candidate.label.lowercased(),
+                                    x: Int(candidate.frame.minX.rounded()), y: Int(candidate.frame.minY.rounded()),
+                                    width: Int(candidate.frame.width.rounded()), height: Int(candidate.frame.height.rounded()))
+                guard dedupe.insert(key).inserted else { continue }
+                chosen[index] = true
+                budget -= 1
+                if candidate.tier == .text { staticTexts += 1 }
+            }
+        }
+
+        var ordered = menuBar + openMenu
+        ordered.reserveCapacity(ordered.count + rest.count)
+        for index in rest.indices where chosen[index] {
+            ordered.append(rest[index])
+        }
+        let elements = ordered.enumerated().map { offset, candidate in
+            PerceptionAXElement(
+                info: UIElementInfo(id: offset + 1, role: candidate.role, subrole: candidate.subrole,
+                                    label: candidate.label, value: candidate.value, frame: candidate.frame,
+                                    enabled: candidate.enabled, focused: candidate.focused,
+                                    selected: candidate.selected, isMenuBarItem: candidate.isMenuBarItem),
+                element: candidate.element)
+        }
+        return PerceptionAXResult(elements: elements, truncated: truncated)
+    }
+
+    /// Top-to-bottom lines (centers within `lineTolerance` of the line's first element), left to right within a line.
+    private static func readingOrder(_ items: [Candidate]) -> [Candidate] {
+        guard items.count > 1 else { return items }
+        let byY = items.sorted { $0.frame.midY < $1.frame.midY }
+        var result: [Candidate] = []
+        result.reserveCapacity(items.count)
+        var line: [Candidate] = []
+        var lineY = byY[0].frame.midY
+        for item in byY {
+            if item.frame.midY - lineY > lineTolerance {
+                result.append(contentsOf: line.sorted { $0.frame.minX < $1.frame.minX })
+                line.removeAll(keepingCapacity: true)
+                lineY = item.frame.midY
+            }
+            line.append(item)
+        }
+        result.append(contentsOf: line.sorted { $0.frame.minX < $1.frame.minX })
+        return result
+    }
+}
