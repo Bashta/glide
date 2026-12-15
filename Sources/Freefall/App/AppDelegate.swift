@@ -44,8 +44,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Launch
 
+    /// The user's own app notes: ~/Library/Application Support/Freefall/AppNotes.json, `{"bundle.id": "note"}`.
+    private static func loadAppNotes() {
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
+        let url = support.appendingPathComponent("Freefall/AppNotes.json")
+        guard let data = try? Data(contentsOf: url) else { return }
+        AppNotes.custom = AppNotes.parse(data)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let arguments = CommandLine.arguments
+        Self.loadAppNotes()
 
         #if !DEBUG
         // The debug modes act with the app's own Accessibility and Screen Recording permissions and use the

@@ -50,10 +50,14 @@ public struct AgentSettings: Sendable, Equatable {
     public var settleDelayMs: Int
     /// In `.auto` screenshot mode, attach a screenshot when fewer elements than this were found.
     public var sparseElementThreshold: Int
+    /// Run simple requests ("open Safari", "new tab") without a model turn (see `InstantCommands`).
+    public var instantCommands: Bool
 
     public init(model: String = "haiku", effort: String = "low", maxStepsPerTask: Int = 40,
                 screenshotPolicy: ScreenshotPolicy = .auto, customInstructions: String = "",
-                claudePath: String = "", settleDelayMs: Int = 120, sparseElementThreshold: Int = 12) {
+                claudePath: String = "", settleDelayMs: Int = 120, sparseElementThreshold: Int = 12,
+                instantCommands: Bool = true) {
+        self.instantCommands = instantCommands
         self.model = model
         self.effort = effort
         self.maxStepsPerTask = maxStepsPerTask

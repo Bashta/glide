@@ -571,6 +571,7 @@ final class ActionExecutor: ActionExecuting {
             guard let point = Self.onScreenPoint(in: frame) else {
                 throw ExecutorError.failed("#\(id) is off screen; scroll it into view or look again")
             }
+            try verify(element, id: id, at: point)
             return ResolvedTarget(point: point, element: element)
         case .point(let canvasPoint):
             let point = resolver.currentCanvas.toScreen(canvasPoint)
@@ -578,6 +579,30 @@ final class ActionExecutor: ActionExecuting {
                 throw ExecutorError.failed("\(Self.pointText(canvasPoint)) is outside the screen")
             }
             return ResolvedTarget(point: point, element: nil)
+        }
+    }
+
+    /// Refuses to act on `#id` when it is no longer what the model saw: its role changed, its label changed in
+    /// a way that matters (a "Cancel" that became "Delete": the risk gate judged the old label), or another
+    /// window or app now covers it (the click would land on that instead). Reads that fail are not refusals.
+    private func verify(_ element: ResolvedElement, id: Int, at point: CGPoint) throws {
+        guard let axElement = element.axElement else { return }
+        if let live = ActuationAX.identity(of: axElement) {
+            if let role = live.role, !role.isEmpty, !element.info.role.isEmpty, role != element.info.role {
+                throw ExecutorError.failed("#\(id) changed since you looked (it is now a different kind of element); look again")
+            }
+            if let label = live.label,
+               ElementCheck.labelChangeMatters(role: element.info.role, old: element.info.label, new: label) {
+                throw ExecutorError.failed("#\(id) changed from “\(element.info.label.truncatedForDisplay(30))” to “\(label.truncatedForDisplay(30))”; look again")
+            }
+        }
+        switch ActuationAX.coverage(at: point, of: axElement, pid: element.pid) {
+        case .coveredByApp(let name):
+            throw ExecutorError.failed("#\(id) is covered by \(name); look again")
+        case .coveredByWindow(let title):
+            throw ExecutorError.failed("#\(id) is covered by \(title.map { "the window “\($0.truncatedForDisplay(30))”" } ?? "another window"); look again")
+        case .clear, .unknown:
+            return
         }
     }
 

@@ -201,6 +201,7 @@ private struct SettingsView: View {
                 LabeledContent("Max steps per task", value: "\(settings.maxStepsPerTask)")
             }
             Toggle("Pause when I use the mouse or keyboard", isOn: $settings.pauseOnUserInput)
+            Toggle("Run simple requests instantly (“open Safari”, “new tab”, “scroll down”)", isOn: $settings.instantCommands)
             Toggle("Keep drawings after a task", isOn: $settings.keepAnnotations)
         }
     }

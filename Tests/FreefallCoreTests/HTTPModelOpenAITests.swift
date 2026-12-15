@@ -1012,7 +1012,7 @@ final class HTTPModelOpenAISessionTests: XCTestCase {
         let session = makeSession(recordEvents: false)
         let executor = MockExecutor()
         let ui = MockUI()
-        let settings = AgentSettings(screenshotPolicy: .auto, settleDelayMs: 0, sparseElementThreshold: 5)
+        let settings = AgentSettings(screenshotPolicy: .auto, settleDelayMs: 0, sparseElementThreshold: 5, instantCommands: false)
         let controller = AgentController(session: session, perception: MockPerception(), executor: executor, ui: ui,
                                          settings: { settings })
         controller.submit("open safari", source: .typed)
@@ -1039,7 +1039,7 @@ final class HTTPModelOpenAISessionTests: XCTestCase {
         let executor = MockExecutor()
         let ui = MockUI()
         let controller = AgentController(session: makeSession(recordEvents: false), perception: MockPerception(),
-                                         executor: executor, ui: ui, settings: { AgentSettings(settleDelayMs: 0) })
+                                         executor: executor, ui: ui, settings: { AgentSettings(settleDelayMs: 0, instantCommands: false) })
         controller.submit("open safari", source: .typed)
         await waitUntil("error") { if case .error = controller.phase { return true } else { return false } }
         XCTAssertEqual(ui.errors, ["OpenAI rejected the API key (invalid api key). Check it in Freefall Settings."])

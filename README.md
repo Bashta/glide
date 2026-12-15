@@ -2,7 +2,7 @@
 
 Freefall is an open-source macOS menu-bar app that lets an AI model operate your Mac in real time. You tell it what you want, by typing or by talking, and it clicks, types and scrolls for you while you watch. You can change your mind halfway through, grab the mouse to pause it, or ask it to point something out on screen instead of doing it.
 
-You choose the model. Freefall works with your Claude subscription through the local Claude Code CLI, with an API key from DeepSeek, Kimi (Moonshot), MiniMax, OpenRouter, Anthropic, OpenAI, Google Gemini or Groq, with any Anthropic- or OpenAI-compatible endpoint, or fully offline with Ollama or LM Studio.
+You choose the model. Freefall works with your Claude subscription through the local Claude Code CLI, with OpenCode's free models (no key at all), with an API key from DeepSeek, Kimi (Moonshot), MiniMax, OpenRouter, Anthropic, OpenAI, Google Gemini or Groq, with any Anthropic- or OpenAI-compatible endpoint, or fully offline with Ollama or LM Studio.
 
 There is no Freefall server and no Freefall account. Your instructions and what Freefall reads from the screen go straight from your Mac to the provider you picked, or nowhere at all if you run a local model.
 
@@ -91,6 +91,7 @@ Open Settings from the menu-bar icon. Under **AI provider**, pick one, paste its
 | Provider | How to get access | Default model | Notes |
 | --- | --- | --- | --- |
 | Claude Code | Install Claude Code, run `claude` in Terminal once and sign in | Claude Haiku 5.5 | Uses your Claude Pro or Max subscription through the local CLI. No API key in Freefall. |
+| OpenCode (free models) | Install [OpenCode](https://opencode.ai/download) | `deepseek-v4.1-flash-free` | No key. Freefall runs `opencode serve` on this Mac and uses OpenCode's free models, which have a daily usage limit. Models you've signed in to with `opencode auth login` (for example `github-copilot/<model>`) work too. Adds about 0.5 s per step compared with calling a provider directly. |
 | MiniMax | [platform.minimax.io](https://platform.minimax.io) | `DeepSeek-Flash` | DeepSeek Flash on MiniMax is the fastest setup we have measured: about 0.8 to 1.3 s from instruction to first action. |
 | DeepSeek | [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) | `deepseek-flash` | Direct from DeepSeek. DeepSeek models are text only: they work from the element list, without screenshots. |
 | Kimi (Moonshot) | [platform.moonshot.ai/console/api-keys](https://platform.moonshot.ai/console/api-keys) | `kimi-k2.7-code-highspeed` | Mainland China keys: use "Other Anthropic-compatible API" with `https://api.moonshot.cn/anthropic`. |
@@ -110,6 +111,7 @@ Which one to pick:
 
 - **Fastest:** MiniMax with `DeepSeek-Flash`. DeepSeek directly and Groq are also quick, but their models there are text only, so they can't fall back to screenshots in apps with poor accessibility support.
 - **Already pay for Claude:** Claude Code. Nothing to set up beyond signing in to the CLI.
+- **Free, no key:** OpenCode. Install it and pick it in Settings. The free tier has a usage limit; when it runs out, Freefall says so instead of waiting.
 - **Private:** Ollama or LM Studio. Nothing leaves the Mac. Expect several seconds per step unless you have a fast Mac and a small model.
 - **Many models, one bill:** OpenRouter.
 
@@ -173,6 +175,8 @@ Drawings accept a color name or hex value at the end: `circle #4 "here" red`.
 - **Shortcut**: ⌃⌥Space, ⌃Space, ⌥Space or ⇧⌘Space.
 - **Keep drawings**: leave drawings on screen after a task ends, until the next task or `clear`.
 - **Pause when I use the mouse or keyboard**: on by default.
+- **Run simple requests instantly**: "open Safari", "go to github.com", "new tab", "undo", "scroll down" and similar requests run at once, without asking the model. Anything longer, or an `open` that fails, goes to the model as usual. On by default.
+- **App notes**: short tips about common apps (⌘L in browsers, ⇧⌘G in Finder, Return sends in Slack) are added to what the model sees. Add your own, or hide a built-in one with an empty string, in `~/Library/Application Support/Freefall/AppNotes.json`, keyed by bundle id: `{"com.apple.Safari": "I keep work tabs pinned on the left"}`. Read at launch.
 
 ## Privacy
 
@@ -190,6 +194,7 @@ Freefall has no server. What it sends, and where, depends only on the provider y
 | Provider | Receives the data above |
 | --- | --- |
 | Claude Code | Anthropic, through the Claude Code CLI on your Mac. The CLI runs with session persistence off, so it writes no transcript. |
+| OpenCode | The `opencode` server on your Mac (bound to 127.0.0.1, password-protected), which forwards each request to the model's provider: OpenCode's own service for the free models. Freefall starts it with your OpenCode configuration, plugins and tools turned off. |
 | MiniMax, DeepSeek, Kimi, OpenRouter, Anthropic API, OpenAI, Gemini, Groq | That provider, over HTTPS, directly from your Mac. OpenRouter forwards requests to the model's vendor. Each provider's own data policy applies. |
 | Ollama, LM Studio | Nobody. The server runs on your Mac and the data stays there (unless you point the base URL at another machine). |
 | Custom endpoints | Whatever server you entered. If you change a custom provider's base URL later, the saved key goes to the new server. |
@@ -263,7 +268,8 @@ Sources/
                        the action language parser, the agent loop, the risk gate,
                        the system prompt, observation formatting, coordinate mapping,
                        the Claude Code stream-json protocol (ClaudeSession) and the
-                       HTTP model backends and provider presets (HTTPModel*.swift).
+                       HTTP model backends and provider presets (HTTPModel*.swift),
+                       the OpenCode backend (OpenCode*.swift), instant commands and app notes.
   Freefall/
     App/               App lifecycle and wiring, backend selection (ModelSessionRouter),
                        API key storage, and the debug modes (bench, dry run, run task, model list).

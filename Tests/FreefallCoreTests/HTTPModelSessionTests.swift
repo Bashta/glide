@@ -1531,7 +1531,7 @@ final class HTTPModelSessionTests: XCTestCase {
     private func makeController(_ session: HTTPModelSession) -> (AgentController, MockExecutor, MockUI) {
         let executor = MockExecutor()
         let ui = MockUI()
-        let settings = AgentSettings(screenshotPolicy: .auto, settleDelayMs: 0, sparseElementThreshold: 5)
+        let settings = AgentSettings(screenshotPolicy: .auto, settleDelayMs: 0, sparseElementThreshold: 5, instantCommands: false)
         let controller = AgentController(session: session, perception: MockPerception(), executor: executor, ui: ui,
                                          settings: { settings })
         return (controller, executor, ui)

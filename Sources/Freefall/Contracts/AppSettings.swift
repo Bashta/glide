@@ -201,6 +201,8 @@ final class AppSettings: ObservableObject {
     @Published var keepAnnotations: Bool { didSet { defaults.set(keepAnnotations, forKey: Keys.keepAnnotations) } }
     /// Pause the agent while the user moves the mouse or types.
     @Published var pauseOnUserInput: Bool { didSet { defaults.set(pauseOnUserInput, forKey: Keys.pauseOnInput) } }
+    /// Simple requests ("open Safari", "new tab") run at once, without a model turn.
+    @Published var instantCommands: Bool { didSet { defaults.set(instantCommands, forKey: Keys.instantCommands) } }
     @Published var hasCompletedOnboarding: Bool { didSet { defaults.set(hasCompletedOnboarding, forKey: Keys.onboarded) } }
 
     init(defaults: UserDefaults = .standard) {
@@ -225,6 +227,7 @@ final class AppSettings: ObservableObject {
         hotKey = HotKeyPreset(rawValue: defaults.string(forKey: Keys.hotKey) ?? "") ?? .controlOptionSpace
         keepAnnotations = defaults.object(forKey: Keys.keepAnnotations) as? Bool ?? true
         pauseOnUserInput = defaults.object(forKey: Keys.pauseOnInput) as? Bool ?? true
+        instantCommands = defaults.object(forKey: Keys.instantCommands) as? Bool ?? true
         hasCompletedOnboarding = defaults.bool(forKey: Keys.onboarded)
     }
 
@@ -235,7 +238,7 @@ final class AppSettings: ObservableObject {
     var agentSettings: AgentSettings {
         AgentSettings(model: model, effort: effort, maxStepsPerTask: maxStepsPerTask,
                       screenshotPolicy: screenshotPolicy, customInstructions: customInstructions,
-                      claudePath: claudePath)
+                      claudePath: claudePath, instantCommands: instantCommands)
     }
 
     // MARK: Providers
@@ -386,6 +389,7 @@ final class AppSettings: ObservableObject {
         static let hotKey = "hotKey"
         static let keepAnnotations = "keepAnnotations"
         static let pauseOnInput = "pauseOnUserInput"
+        static let instantCommands = "instantCommands"
         static let onboarded = "hasCompletedOnboarding"
     }
 }

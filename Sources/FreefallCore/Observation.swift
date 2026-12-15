@@ -176,6 +176,9 @@ public enum ObservationFormatter {
         var header = "app: \(clean(obs.appName, max: 60))"
         if let w = obs.windowTitle, !w.isEmpty { header += "  window: \"\(clean(w, max: 80))\"" }
         out.append(header)
+        if let note = AppNotes.note(forBundleID: obs.bundleID) {
+            out.append("app notes: " + clean(note, max: 300))
+        }
         let cur = obs.canvas.toCanvas(obs.cursor)
         out.append("canvas: \(Int(obs.canvas.size.width))x\(Int(obs.canvas.size.height))  cursor: \(Int(cur.x.rounded())),\(Int(cur.y.rounded()))")
 
@@ -224,6 +227,10 @@ public enum ObservationFormatter {
             case .control, .lineSeparator, .paragraphSeparator, .spaceSeparator:
                 pendingSpace = !scalars.isEmpty // Leading and trailing spaces are dropped.
                 continue
+            case .format:
+                // Invisible (zero-width space, joiners, direction marks): dropped, so "Se\u{200B}nd" reads
+                // as "Send" to the model and to the risk gate.
+                continue
             default:
                 break
             }
@@ -252,4 +259,28 @@ public enum ObservationFormatter {
         f.dateFormat = "HH:mm:ss"
         return f
     }()
+}
+
+/// A hash of what an observation shows (app, window, every element's role, label, value, state and rounded
+/// frame), to notice that commands changed nothing. nil when the screen has too few elements to tell.
+public enum ScreenFingerprint {
+    public static func of(_ observation: ScreenObservation) -> Int? {
+        guard observation.accessibilityAvailable, observation.elements.count >= 3 else { return nil }
+        var hasher = Hasher()
+        hasher.combine(observation.appName)
+        hasher.combine(observation.windowTitle)
+        for element in observation.elements {
+            hasher.combine(element.role)
+            hasher.combine(element.label)
+            hasher.combine(element.value)
+            hasher.combine(element.focused)
+            hasher.combine(element.selected)
+            hasher.combine(element.enabled)
+            hasher.combine(Int(element.frame.minX.rounded()))
+            hasher.combine(Int(element.frame.minY.rounded()))
+            hasher.combine(Int(element.frame.width.rounded()))
+            hasher.combine(Int(element.frame.height.rounded()))
+        }
+        return hasher.finalize()
+    }
 }

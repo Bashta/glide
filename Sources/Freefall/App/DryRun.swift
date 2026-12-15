@@ -35,6 +35,7 @@ enum DryRun {
         let executor = PrintingExecutor()
         let ui = PrintingUI()
         agentSettings.maxStepsPerTask = 0 // stop after the first reply
+        agentSettings.instantCommands = false // these modes test the model
         let frozen = agentSettings
         let agent = AgentController(session: session, perception: perception, executor: executor, ui: ui,
                                     settings: { frozen })

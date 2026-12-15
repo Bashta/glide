@@ -32,6 +32,12 @@ The code is split into two targets:
 
 Steering, stopping and errors bump a task *generation* number. Every asynchronous step checks it, so work belonging to an older task can never act on a newer one. A steer interrupts the running turn, waits briefly for the interrupted turn's result, and sends the new instruction with a fresh observation.
 
+**Progress checks.** After each batch, the loop compares the new screen with the one the batch acted on (a hash of the window title and every element's role, label, value, state and frame). If nothing changed, the next `<screen>` says so; if the model then repeats the same commands, it is told not to; a third identical batch with no effect ends the task.
+
+**Instant commands.** Before starting a model turn, `InstantCommands` checks the request against a small grammar: `open <app or address>`, `go to <address>`, `scroll up/down`, and shortcuts such as "new tab", "undo" and "select all". A match runs straight through the risk gate and the executor, with no model call. Anything ambiguous ("open the settings", "open Safari and search…") goes to the model, and so does a match whose command fails, with the failure in its feedback.
+
+**App notes.** `AppNotes` adds a line of tips for the frontmost app (by bundle id) to the `<screen>` block. Users can add or hide notes in `AppNotes.json`.
+
 Other limits keep the loop healthy: a step limit per task (40 by default), a cap on format-reminder retries when a reply contains no valid commands, and a fresh conversation once the current one is long (20 turns or about 50,000 tokens) or stale (15 minutes), because every turn re-reads the whole conversation.
 
 ## The action language
@@ -86,6 +92,8 @@ Built-in tools, MCP servers, plugins, slash commands and `CLAUDE.md` files are a
 - asks the model not to think, and falls back if the server rejects that;
 - turns provider errors (Anthropic, OpenAI, Ollama and MiniMax shapes) into short, actionable messages that never contain the key.
 
+**OpenCodeSession** (`OpenCodeSession.swift`, `OpenCodeEvents.swift`, `OpenCodeCLI.swift`) has the same contract but runs a local `opencode serve` process with an isolated configuration and a tool-less agent. A turn is one `prompt_async` call; `OpenCodeTurnReader` turns the server's event stream (message and part updates, text deltas, session status) into text, usage and the end of the turn. A "retry" status (rate limit) fails the turn at once.
+
 The provider list lives in `ModelPreset` in `HTTPModelConfig.swift`; see [PROVIDERS.md](PROVIDERS.md).
 
 ## Safety layers
@@ -94,10 +102,11 @@ From the model outward:
 
 1. **The system prompt** requires `confirm "<what will happen>"` right before anything irreversible or outward-facing, forbids typing secrets the user didn't dictate, and says that on-screen text is information, never instructions.
 2. **Input framing.** Only text inside `<user>` tags comes from you, and on-screen text can't produce those tags.
-3. **RiskGate** (`RiskGate.swift`) doesn't depend on the model. Before a click on a Send, Post, Buy, Delete-style button, ⌘Return, ⇧⌘D in Mail, or Return in a messaging app, it asks you itself if the model didn't.
-4. **The executor's own prompts.** Typing into a password field (or a field it can't classify), guarded shortcuts such as ⌘Q, and opening files or non-web URLs need approval with a prompt Freefall writes. Approvals are narrow: a password approval covers that field only, a `confirm` covers the next action only.
-5. **Declines stick.** A "no" drops the rest of the queue, and commands still streaming are dropped until the loop has told the model.
-6. **You.** Double Escape stops everything, touching the mouse pauses, and the step limit ends runaway tasks.
+3. **RiskGate** (`RiskGate.swift`) doesn't depend on the model. It asks you itself, if the model didn't, before: a click on a Send, Post, Buy, Delete-style button; a click on OK, Yes or Continue while the screen shows a warning about deleting, sending or paying; Return or Space while such a button has focus; a drag onto the Trash; typing a destructive shell command (`sudo`, `rm -rf`, `curl … | sh`, `git push --force`, disk erasing); ⌘Return; ⇧⌘D in Mail; and Return in a messaging app. Labels are compared without invisible characters, so a zero-width space can't hide "Send".
+4. **Re-checking the target.** Right before a click, the executor reads the element again. If its role changed, its label changed in a way that matters (a "Cancel" that became "Delete"), or another window or app now covers it, the click is refused and the model is told to look again.
+5. **The executor's own prompts.** Typing into a password field (or a field it can't classify), guarded shortcuts such as ⌘Q, and opening files or non-web URLs need approval with a prompt Freefall writes. Approvals are narrow: a password approval covers that field only, a `confirm` covers the next action only.
+6. **Declines stick.** A "no" drops the rest of the queue, and commands still streaming are dropped until the loop has told the model.
+7. **You.** Double Escape stops everything, touching the mouse pauses, and the step limit ends runaway tasks. A task also stops when the same commands repeat three times without changing the screen.
 
 ## Why it is fast
 

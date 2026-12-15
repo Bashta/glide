@@ -61,6 +61,8 @@ final class MockPerception: Perceiving {
     var labels: [Int: String] = [:]
     var accessibilityAvailable = true
     var screenRecordingAvailable = true
+    /// When set, every observation has this window title (so a screen can look unchanged).
+    var fixedWindowTitle: String?
     /// `includeScreenshot` of every call.
     private(set) var calls: [Bool] = []
     /// When true, the next observe() suspends until `release()`.
@@ -83,7 +85,7 @@ final class MockPerception: Perceiving {
             UIElementInfo(id: $0 + 1, role: "AXButton", label: labels[$0 + 1] ?? "Button \($0 + 1)",
                           frame: CGRect(x: 20, y: 30 * $0, width: 40, height: 20))
         }
-        return ScreenObservation(appName: "TestApp", windowTitle: "Window \(n)", canvas: .unknown,
+        return ScreenObservation(appName: "TestApp", windowTitle: fixedWindowTitle ?? "Window \(n)", canvas: .unknown,
                                  elements: menu + rest,
                                  screenshotJPEG: includeScreenshot && screenRecordingAvailable ? Data([0xFF, 0xD8, 0xFF]) : nil,
                                  accessibilityAvailable: accessibilityAvailable,
@@ -107,6 +109,8 @@ final class MockExecutor: ActionExecuting {
     private(set) var cancelCount = 0
     private var queue: [Action] = []
     var pendingFeedback: [String] = []
+    /// The next action that touches the UI fails with this message.
+    var failNext: String?
 
     func enqueue(_ action: Action) {
         enqueued.append(action)
@@ -128,7 +132,12 @@ final class MockExecutor: ActionExecuting {
             case let .say(text):
                 delegate?.executorDidSay(text)
             default:
-                break
+                if action.touchesUI, let message = failNext {
+                    failNext = nil
+                    pendingFeedback.append(message)
+                    delegate?.executorDidFail(action, error: message)
+                    continue
+                }
             }
             performed.append(action)
         }

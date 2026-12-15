@@ -135,6 +135,7 @@ enum TaskRunner {
         let modelID = options.modelID ?? settings.model
         var agentSettings = settings.agentSettings
         agentSettings.model = modelID
+        agentSettings.instantCommands = false // this mode tests the model
         let frozen = agentSettings
 
         let session: ClaudeSessioning

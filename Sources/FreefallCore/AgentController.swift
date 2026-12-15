@@ -35,6 +35,12 @@ public final class AgentController: ActionExecutorDelegate {
     private var generation = 0
     private var stepCount = 0
     private var formatRetries = 0
+    /// Progress tracking within a task: the screen the last commands acted on, those commands, and how many
+    /// batches in a row repeated the previous one without changing the screen.
+    private var lastScreenFingerprint: Int?
+    private var lastBatch: [Action] = []
+    private var pendingBatch: [Action] = []
+    private var repeatStreak = 0
     /// The task's first message, until it has been sent (a steer before then folds into it).
     private var unsentTaskInstruction: String?
     private var pendingSteer: String?
@@ -247,6 +253,7 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     public func executorDidFail(_ action: Action, error: String) {
+        instantRunFailed = true
         // The model hears about it through `executor.takeFeedback()` in the next <screen>.
         let what = action.shortDescription
         ui.agentActivity("Couldn't \(what.prefix(1).lowercased() + what.dropFirst()): \(error)")
@@ -276,11 +283,50 @@ public final class AgentController: ActionExecutorDelegate {
 
     // MARK: Starting and steering
 
-    private func startTask(_ instruction: String) {
+    /// Set when an action fails during an instant command, so the task falls back to the model.
+    private var instantRunFailed = false
+
+    /// Runs a request the instant-command grammar understood, without a model turn. If any command fails
+    /// (an app name that isn't installed, say), the request goes to the model with that feedback.
+    private func runInstant(_ actions: [Action], instruction: String) {
+        generation += 1
+        let gen = generation
+        resetProgressTracking()
+        clearSteer()
+        phaseBeforeConfirm = nil
+        executor.isPaused = false
+        instantRunFailed = false
+        ui.agentTaskStarted(instruction)
+        phase = .acting
+        for action in actions {
+            if let question = RiskGate.question(for: action, screen: screenForGate, openedApp: nil) {
+                executor.enqueue(.confirm(question))
+            }
+            executor.enqueue(action)
+        }
+        Task { [weak self, executor] in
+            await executor.drain()
+            guard let self, gen == self.generation else { return }
+            if self.instantRunFailed {
+                agentLog.info("Instant command failed; asking the model")
+                self.startTask(instruction, allowInstant: false) // The failure reaches the model as feedback.
+            } else {
+                _ = executor.takeFeedback()
+                self.finishTask()
+            }
+        }
+    }
+
+    private func startTask(_ instruction: String, allowInstant: Bool = true) {
+        if allowInstant, settings().instantCommands, let actions = InstantCommands.actions(for: instruction) {
+            runInstant(actions, instruction: instruction)
+            return
+        }
         generation += 1
         let gen = generation
         stepCount = 0
         formatRetries = 0
+        resetProgressTracking()
         clearSteer()
         phaseBeforeConfirm = nil
         taskAwaitsCLI = false
@@ -376,6 +422,35 @@ public final class AgentController: ActionExecutorDelegate {
         Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
     }
 
+    private func resetProgressTracking() {
+        lastScreenFingerprint = nil
+        lastBatch = []
+        pendingBatch = []
+        repeatStreak = 0
+    }
+
+    /// Feedback about progress for the next message, and whether to stop: compares the new screen with the
+    /// one the last commands acted on. Only for screens with an element list (a screenshot-only screen
+    /// can change without its elements changing).
+    func progressNotes(for observation: ScreenObservation, afterBatch batch: [Action]) -> (notes: [String], stop: Bool) {
+        let fingerprint = ScreenFingerprint.of(observation)
+        defer {
+            lastScreenFingerprint = fingerprint
+            if !batch.isEmpty { lastBatch = batch }
+        }
+        guard let fingerprint, let previous = lastScreenFingerprint, !batch.isEmpty, fingerprint == previous else {
+            repeatStreak = 0
+            return ([], false)
+        }
+        repeatStreak = batch == lastBatch ? repeatStreak + 1 : 0
+        if repeatStreak >= 2 { return ([], true) }
+        var notes = ["the screen looks the same as before your last commands: they may not have worked"]
+        if repeatStreak == 1 {
+            notes.append("you repeated the same commands and nothing changed: don't repeat them; try another way or say what is blocking you")
+        }
+        return (notes, false)
+    }
+
     private func steer(_ instruction: String) {
         executor.cancelAll()
         if phase == .paused { executor.isPaused = false }
@@ -384,6 +459,7 @@ public final class AgentController: ActionExecutorDelegate {
         let gen = generation
         stepCount = 0
         formatRetries = 0
+        resetProgressTracking()
 
         if let unsent = unsentTaskInstruction {
             // The task's first message hasn't gone out yet (still observing): fold the new words into it.
@@ -479,14 +555,23 @@ public final class AgentController: ActionExecutorDelegate {
         switch outgoing {
         case .task:
             guard let instruction = unsentTaskInstruction else { return }
+            lastScreenFingerprint = ScreenFingerprint.of(observation)
             let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback())
             text = TurnMessage.task(instruction, observation: screen)
         case .steer:
             guard let instruction = pendingSteer else { return }
+            lastScreenFingerprint = ScreenFingerprint.of(observation)
             let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback())
             text = TurnMessage.steer(instruction, observation: screen)
         case let .continuation(extraFeedback):
-            let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback() + extraFeedback)
+            let progress = progressNotes(for: observation, afterBatch: pendingBatch)
+            pendingBatch = []
+            if progress.stop {
+                ui.agentSaid("I stopped: the same steps kept repeating without changing anything.")
+                finishTask()
+                return
+            }
+            let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback() + extraFeedback + progress.notes)
             text = TurnMessage.continuation(observation: screen)
         case let .formatReminder(problems):
             let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback())
@@ -562,6 +647,8 @@ public final class AgentController: ActionExecutorDelegate {
         var confirmCoversNext = false
         /// The target of an `open` in this batch: later commands probably go to that app.
         var openedApp: String?
+        /// The commands of this turn that touch the UI (for spotting a batch that repeats without effect).
+        var uiActions: [Action] = []
     }
 
     private func handle(_ event: ClaudeEvent) {
@@ -622,7 +709,10 @@ public final class AgentController: ActionExecutorDelegate {
 
     private func enqueue(_ action: Action) {
         turn.hadValidOutput = true
-        if action.touchesUI { turn.sawUIAction = true }
+        if action.touchesUI {
+            turn.sawUIAction = true
+            turn.uiActions.append(action)
+        }
         if turn.firstActionMs == nil { turn.firstActionMs = Self.elapsedMilliseconds(since: turn.sentAt) }
         // The prompt asks for `confirm` right before anything outward-facing or destructive; when the
         // model left it out, ask the user anyway.
@@ -721,6 +811,7 @@ public final class AgentController: ActionExecutorDelegate {
         } else {
             outgoing = .continuation(extraFeedback: finished.invalid)
         }
+        pendingBatch = finished.uiActions
         let settleMs = finished.sawUIAction ? max(0, current.settleDelayMs) : 0
         Task { [weak self] in
             if settleMs > 0 {

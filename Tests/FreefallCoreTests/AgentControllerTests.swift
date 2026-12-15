@@ -9,7 +9,7 @@ final class AgentControllerTests: XCTestCase {
     private var perception: MockPerception!
     private var executor: MockExecutor!
     private var ui: MockUI!
-    private var settings = AgentSettings(screenshotPolicy: .auto, settleDelayMs: 0, sparseElementThreshold: 5)
+    private var settings = AgentSettings(screenshotPolicy: .auto, settleDelayMs: 0, sparseElementThreshold: 5, instantCommands: false)
     private var controller: AgentController!
     private var phaseChanges: [AgentPhase] = []
 
@@ -53,6 +53,48 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertTrue(executor.delegate === controller)
         XCTAssertEqual(ui.phases, [.starting, .thinking])
         XCTAssertEqual(phaseChanges, ui.phases)
+    }
+
+    func testUnchangedScreenIsReportedAndRepeatingLoopsStop() async {
+        perception.fixedWindowTitle = "Same"
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].contains("the screen looks the same as before your last commands"))
+        XCTAssertFalse(session.sentTexts[1].contains("you repeated the same commands"))
+
+        session.reply("click #3\n")
+        await waitUntil("third message") { session.sent.count == 3 }
+        XCTAssertTrue(session.sentTexts[2].contains("you repeated the same commands and nothing changed"))
+
+        session.reply("click #3\n")
+        await waitUntil("stopped") { controller.phase == .idle }
+        XCTAssertEqual(session.sent.count, 3, "a third identical batch with no effect ends the task")
+        XCTAssertEqual(ui.said.last, "I stopped: the same steps kept repeating without changing anything.")
+    }
+
+    func testAChangingScreenGetsNoProgressNote() async {
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        XCTAssertFalse(session.sentTexts[1].contains("looks the same"))
+    }
+
+    func testInstantCommandRunsWithoutTheModel() async {
+        settings.instantCommands = true
+        controller.submit("open Safari", source: .voice)
+        await waitUntil("done") { controller.phase == .idle && executor.performed == [.open("Safari")] }
+        XCTAssertTrue(session.sent.isEmpty, "no model turn")
+        XCTAssertEqual(ui.tasks, ["open Safari"])
+    }
+
+    func testFailedInstantCommandFallsBackToTheModel() async {
+        settings.instantCommands = true
+        executor.failNext = "no app named Safarri"
+        controller.submit("open Safarri", source: .voice)
+        await waitUntil("model asked") { session.sent.count == 1 }
+        XCTAssertTrue(session.sentTexts[0].contains("no app named Safarri"), "the model hears what failed")
+        XCTAssertTrue(session.sentTexts[0].hasSuffix("<user>open Safarri</user>"))
     }
 
     func testEmptyInstructionIsIgnored() async {

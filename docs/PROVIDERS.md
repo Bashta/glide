@@ -6,7 +6,7 @@ Model names change often. Everything here was checked against provider documenta
 
 ## How Freefall talks to models
 
-There are four backends:
+There are five backends:
 
 | Backend | Wire format | Endpoint Freefall calls | Used by |
 | --- | --- | --- | --- |
@@ -14,6 +14,7 @@ There are four backends:
 | `anthropicAPI` | Anthropic Messages API, streamed with server-sent events | `{base URL}/v1/messages` | MiniMax, DeepSeek, Kimi, OpenRouter, Anthropic API, custom Anthropic-compatible |
 | `openAI` | OpenAI Chat Completions, streamed with server-sent events | `{base URL}/chat/completions` | OpenAI, Gemini, Groq, LM Studio, custom OpenAI-compatible |
 | `ollama` | Ollama's native API, streamed as NDJSON | `{base URL}/api/chat` | Ollama |
+| `openCode` | A local `opencode serve` process: REST to start a turn, server-sent events for the reply | `http://127.0.0.1:<random port>` | OpenCode |
 
 For the Anthropic format, a base URL that already ends in `/v1` or `/v1/messages` is accepted as is. For the OpenAI format, the base URL is the part before `/chat/completions` and normally ends in `/v1`.
 
@@ -27,6 +28,7 @@ Some models can't read images. A preset lists them as text-only (the DeepSeek mo
 
 | Id | Title | Backend | Base URL | Auth header | Default model | Suggested models |
 | --- | --- | --- | --- | --- | --- | --- |
+| `opencode` | OpenCode (free models) | `openCode` | a local server Freefall starts | Basic auth with a random password | `deepseek-v4.1-flash-free` | `deepseek-v4.1-flash-free`, `mimo-v2.6-flash-free`, `nemotron-3.5-super-vl-free`, `hy4-flash-free`, listed with `opencode models` |
 | `minimax` | MiniMax | `anthropicAPI` | `https://api.minimax.io/anthropic` | `x-api-key` | `DeepSeek-Flash` | `DeepSeek-Flash`, `MiniMax-M3.1-Flash`, `MiniMax-M3` |
 | `deepseek` | DeepSeek | `anthropicAPI` | `https://api.deepseek.com/anthropic` | `x-api-key` | `deepseek-flash` | `deepseek-flash`, `deepseek-v4-pro` |
 | `kimi` | Kimi (Moonshot) | `anthropicAPI` | `https://api.moonshot.ai/anthropic` | `Authorization: Bearer` | `kimi-k2.7-code-highspeed` | `kimi-k2.7-code-highspeed`, `kimi-k3`, `kimi-k2.6` |
@@ -53,6 +55,24 @@ Not an API preset: Freefall starts your local `claude` CLI and talks to it over 
 3. In Freefall Settings, pick Claude Code. Choose Fastest (Haiku 5.5), Balanced (Sonnet 5.5) or Smartest (Opus 5.5).
 
 Freefall looks for the binary in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` and your `PATH`, and asks a login shell as a last resort. If it lives elsewhere, pick Claude Code as the provider and set Settings > Claude Code CLI > CLI path (the section only appears while Claude Code is selected). Apps opened from Finder don't see variables exported in your shell profile, so `ANTHROPIC_API_KEY` set there won't reach the CLI; signing in is the reliable route.
+
+### OpenCode
+
+No API key. Freefall drives [OpenCode](https://opencode.ai)'s headless server, which gives free access to a few fast models (DeepSeek V4.1 Flash among them) and to any provider you have signed in to with OpenCode.
+
+1. Install OpenCode: `curl -fsSL https://opencode.ai/install | bash` or `brew install anomalyco/tap/opencode`.
+2. In Freefall Settings, pick **OpenCode (free models)** and click **Test connection**.
+
+How it works:
+
+- Freefall finds `opencode` in `~/.opencode/bin`, Homebrew, `/usr/local/bin`, `~/.local/bin`, npm and bun folders, the OpenCode desktop app, or through a login shell.
+- It starts `opencode serve --hostname 127.0.0.1 --port 0 --pure` with a random password (`OPENCODE_SERVER_PASSWORD`), reads the port from its output, and stops the server when Freefall quits. A server left behind by a crash is stopped at the next launch.
+- The server runs with an empty config folder and OpenCode's plugins, project config, Claude Code import, skills, LSP downloads, sharing and auto-update turned off. Freefall defines one agent, `freefall`, with Freefall's system prompt, every tool disabled and every permission denied, so the model can only write Freefall commands.
+- Each turn is `POST /session/{id}/prompt_async`; the reply streams from `GET /event`, and Freefall runs each command as its line arrives, as with the other backends. `interrupt` calls `/session/{id}/abort`.
+- Model names without a slash use OpenCode's own provider (`deepseek-v4.1-flash-free`). Use `provider/model` for others, e.g. `github-copilot/gpt-5.4-mini` after `opencode auth login`. **Refresh models** runs `opencode models`.
+- DeepSeek models sometimes write commands as DeepSeek's tool-call markup; Freefall reads the command out of that markup.
+
+Limits: the free models are rate-limited per user. When OpenCode reports the limit, Freefall stops the turn at once with a message instead of letting OpenCode retry. Each step costs about 0.5 s more than calling a provider directly (the first about 2 s more), because requests pass through the local server. Models marked text-only (`deepseek-v4.1-flash-free`, `hy4-flash-free`) get no screenshots.
 
 ### MiniMax
 

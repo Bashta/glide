@@ -280,3 +280,75 @@ enum ActuationAX {
         return (object as! AXValue)
     }
 }
+
+// MARK: - Re-checking a target
+
+extension ActuationAX {
+    /// An element's role and name as it is now.
+    struct Identity {
+        var role: String?
+        var title: String?
+        var description: String?
+
+        /// The name a person sees: the title, else the description.
+        var label: String? {
+            for candidate in [title, description] {
+                if let text = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { return text }
+            }
+            return nil
+        }
+    }
+
+    /// Reads role, title and description in one round trip; nil when the element can't be read.
+    static func identity(of element: AXUIElement) -> Identity? {
+        AXUIElementSetMessagingTimeout(element, queryTimeout)
+        let attributes = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute] as CFArray
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
+              let list = values as? [AnyObject], list.count == 3 else { return nil }
+        func string(_ object: AnyObject) -> String? { object as? String }
+        return Identity(role: string(list[0]), title: string(list[1]), description: string(list[2]))
+    }
+
+    /// What is on top at `point` compared with the element about to be clicked.
+    enum Coverage {
+        case clear
+        /// Another app's window is on top (a dialog, a notification, a window that moved).
+        case coveredByApp(String)
+        /// Another window of the same app is on top (a sheet, a popover, a new window).
+        case coveredByWindow(String?)
+        /// Couldn't tell (no hit, Freefall's own overlay on top, an element without a window).
+        case unknown
+    }
+
+    /// Hit-tests `point` and compares the element found there with `element` (of process `pid`).
+    static func coverage(at point: CGPoint, of element: AXUIElement, pid: pid_t) -> Coverage {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, queryTimeout)
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hitRef) == .success,
+              let hit = hitRef else { return .unknown }
+        var hitPID: pid_t = 0
+        guard AXUIElementGetPid(hit, &hitPID) == .success else { return .unknown }
+        if hitPID == ProcessInfo.processInfo.processIdentifier { return .unknown }
+        if hitPID != pid {
+            let name = NSRunningApplication(processIdentifier: hitPID)?.localizedName ?? "another app"
+            // The Dock and the menu bar sit above everything; elements there have their own pid.
+            return .coveredByApp(name)
+        }
+        guard let hitWindow = window(of: hit), let targetWindow = window(of: element) else { return .unknown }
+        if CFEqual(hitWindow, targetWindow) { return .clear }
+        AXUIElementSetMessagingTimeout(hitWindow, queryTimeout)
+        var titleRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(hitWindow, kAXTitleAttribute as CFString, &titleRef)
+        let title = (titleRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .coveredByWindow(title?.isEmpty == false ? title : nil)
+    }
+
+    private static func window(of element: AXUIElement) -> AXUIElement? {
+        AXUIElementSetMessagingTimeout(element, queryTimeout)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &ref) == .success else { return nil }
+        return axElement(ref)
+    }
+}
