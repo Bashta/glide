@@ -19,10 +19,15 @@ public struct UIElementInfo: Sendable, Equatable {
     public var selected: Bool
     /// Top-level item of the app's menu bar ("File", "Edit", …).
     public var isMenuBarItem: Bool
+    /// The menu, popover, sheet or dialog the element is in (drawn above the window), if any.
+    public var layer: ElementLayer?
+    /// The text of the sheet, dialog or popover the element is in (title and message, at most
+    /// `ElementLayers.dialogTextLimit` characters), for judging what its buttons confirm.
+    public var dialog: String?
 
     public init(id: Int, role: String, subrole: String? = nil, label: String, value: String? = nil,
                 frame: CGRect, enabled: Bool = true, focused: Bool = false, selected: Bool = false,
-                isMenuBarItem: Bool = false) {
+                isMenuBarItem: Bool = false, layer: ElementLayer? = nil, dialog: String? = nil) {
         self.id = id
         self.role = role
         self.subrole = subrole
@@ -33,6 +38,8 @@ public struct UIElementInfo: Sendable, Equatable {
         self.focused = focused
         self.selected = selected
         self.isMenuBarItem = isMenuBarItem
+        self.layer = layer
+        self.dialog = dialog
     }
 
     public var isSecure: Bool { role == "AXSecureTextField" || subrole == "AXSecureTextField" }
@@ -148,7 +155,9 @@ public enum ObservationFormatter {
     }
 
     /// Formats one element line, e.g. `#7 field "Search" ="cats" @640,52 520x28 (focused)`.
-    public static func line(for e: UIElementInfo, canvas: Canvas) -> String {
+    /// - Parameter showLayer: Adds ` (in sheet)` and the like for an element in a layer (`format`
+    ///   leaves it out when nothing is behind the layer, and for menu items in a menu).
+    public static func line(for e: UIElementInfo, canvas: Canvas, showLayer: Bool = true) -> String {
         var s = "#\(e.id) \(roleName(e.role, subrole: e.subrole))"
         let label = clean(e.label, max: 70)
         if !label.isEmpty { s += " \"\(label)\"" }
@@ -169,7 +178,26 @@ public enum ObservationFormatter {
         if e.focused { s += " (focused)" }
         if e.selected { s += " (selected)" }
         if !e.enabled { s += " (disabled)" }
+        if showLayer, let layer = e.layer, !(layer == .menu && e.role == "AXMenuItem") {
+            s += " (in \(layer.rawValue))"
+        }
         return s
+    }
+
+    /// Longest sheet or dialog text in the screen header.
+    static let layerHeaderLimit = 120
+
+    /// `open sheet: "Delete 3 items? This cannot be undone."` for each distinct sheet, dialog or popover
+    /// with text (at most two), so the model reads what the layer asks before its buttons.
+    static func layerHeaders(_ elements: [UIElementInfo]) -> [String] {
+        var lines: [String] = []
+        var seen = Set<String>()
+        for e in elements {
+            guard let layer = e.layer, layer != .menu, let text = e.dialog, seen.insert(text).inserted else { continue }
+            lines.append("open \(layer.rawValue): \"\(clean(text, max: layerHeaderLimit))\"")
+            if lines.count == 2 { break }
+        }
+        return lines
     }
 
     /// The full `<screen>` block.
@@ -197,11 +225,14 @@ public enum ObservationFormatter {
                 out.append("menu: " + menu.map { "#\($0.id) \(clean($0.label, max: 24))" }.joined(separator: "  "))
             }
             let rest = obs.elements.filter { !$0.isMenuBarItem }
+            out.append(contentsOf: layerHeaders(rest))
             if rest.isEmpty {
                 out.append("elements: none found — use a screenshot (`look screenshot`) and click by coordinates")
             } else {
                 out.append("elements:")
-                for e in rest { out.append(line(for: e, canvas: obs.canvas)) }
+                // When everything is in one layer (a dialog window), there's nothing behind to tell it from.
+                let showLayer = rest.contains { $0.layer == nil } || Set(rest.map(\.layer)).count > 1
+                for e in rest { out.append(line(for: e, canvas: obs.canvas, showLayer: showLayer)) }
                 if obs.truncated { out.append("… (list truncated; scroll or take a screenshot to see more)") }
             }
         }
@@ -265,8 +296,8 @@ public enum ObservationFormatter {
     }()
 }
 
-/// A hash of what an observation shows (app, window, every element's role, label, value, state and rounded
-/// frame), to notice that commands changed nothing. nil when the screen has too few elements to tell.
+/// A hash of what an observation shows (app, window, every element's role, label, value, state, layer and
+/// rounded frame), to notice that commands changed nothing. nil when the screen has too few elements to tell.
 public enum ScreenFingerprint {
     public static func of(_ observation: ScreenObservation) -> Int? {
         guard observation.accessibilityAvailable, observation.elements.count >= 3 else { return nil }
@@ -280,6 +311,7 @@ public enum ScreenFingerprint {
             hasher.combine(element.focused)
             hasher.combine(element.selected)
             hasher.combine(element.enabled)
+            hasher.combine(element.layer)
             hasher.combine(Int(element.frame.minX.rounded()))
             hasher.combine(Int(element.frame.minY.rounded()))
             hasher.combine(Int(element.frame.width.rounded()))

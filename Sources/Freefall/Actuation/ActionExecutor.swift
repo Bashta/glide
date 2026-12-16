@@ -56,6 +56,11 @@ final class ActionExecutor: ActionExecuting {
     private var confirmCoversPassword = false
     /// The `confirm` right before the action being performed covers its password checks.
     private var actionIsConfirmed = false
+    /// The text of the last approved `confirm`, taken (like `confirmApprovedAt`) by the next action.
+    private var approvedConfirmText: String?
+    /// The approved `confirm` right before the action being performed, whatever it said: it can cover
+    /// the live Return/Space question when it names the same button (`LiveKeyCheck.Question`).
+    private var precedingConfirm: String?
     /// Password fields the user approved typing into, each approval for that field only.
     private var approvedPasswordFields: [(element: AXUIElement, uptime: TimeInterval)] = []
     /// The last approved guarded-shortcut or `open` prompt, cleared by any other approval.
@@ -144,6 +149,8 @@ final class ActionExecutor: ActionExecuting {
         confirmApprovedAt = nil
         confirmCoversPassword = false
         actionIsConfirmed = false
+        approvedConfirmText = nil
+        precedingConfirm = nil
         approvedPasswordFields.removeAll()
         lastExactApproval = nil
         resumePauseWaiters() // a paused (now stale) worker wakes up and exits
@@ -231,11 +238,14 @@ final class ActionExecutor: ActionExecuting {
         if action.touchesUI {
             // An approved `confirm` that mentioned a password covers the next action that does
             // something, and only that one.
-            actionIsConfirmed = confirmCoversPassword && (confirmApprovedAt.map {
+            let confirmIsFresh = confirmApprovedAt.map {
                 ProcessInfo.processInfo.systemUptime - $0 < Self.approvalWindow
-            } ?? false)
+            } ?? false
+            actionIsConfirmed = confirmCoversPassword && confirmIsFresh
+            precedingConfirm = confirmIsFresh ? approvedConfirmText : nil
             confirmApprovedAt = nil
             confirmCoversPassword = false
+            approvedConfirmText = nil
         }
         let outcome: String
         do {
@@ -273,7 +283,7 @@ final class ActionExecutor: ActionExecuting {
         case let .click(target, button, count, modifiers):
             let mods = modifiers.isEmpty ? "" : " with " + KeyCombo(modifiers: modifiers, key: "").displayName
             announce(action, "\(Self.clickVerb(button: button, count: count)) \(phrase(for: target))\(mods)")
-            try await click(resolve(target), button: button, count: count, modifiers: modifiers)
+            try await click(resolve(target, requireEnabled: true), button: button, count: count, modifiers: modifiers)
 
         case .move(let target):
             announce(action, "Move to \(phrase(for: target))")
@@ -332,7 +342,7 @@ final class ActionExecutor: ActionExecuting {
             await prepareKeyboard()
             try await ensureKeyboardTarget()
             try Task.checkCancellation()
-            await input.press(combos)
+            try await pressCheckingLiveTargets(combos, generation: gen)
             await settle(Self.keySettle)
 
         case .open(let target):
@@ -381,6 +391,7 @@ final class ActionExecutor: ActionExecuting {
             try await askUser(message, generation: gen)
             confirmApprovedAt = ProcessInfo.processInfo.systemUptime
             confirmCoversPassword = PasswordCheck.confirmCovers(message)
+            approvedConfirmText = message
             lastExactApproval = nil
 
         case .look, .done:
@@ -431,7 +442,7 @@ final class ActionExecutor: ActionExecuting {
         announce(action, knownSecure
                  ? "Fill password field \(phrase(for: target))"
                  : "Set \(phrase(for: target)) to “\(Self.firstPart(of: text).truncatedForDisplay(32))”")
-        let resolved = try resolve(target)
+        let resolved = try resolve(target, requireEnabled: true)
         if knownSecure {
             let field = ActuationAX.FocusedField(element: resolved.element?.axElement, role: nil, security: .secure)
             try await checkPasswordField(field, generation: gen)
@@ -675,7 +686,8 @@ final class ActionExecutor: ActionExecuting {
     /// way, so `type "name\tpassword"` can't skip the password question.
     private func typeGuarded(_ text: String, firstField: ActuationAX.FocusedField, action: Action,
                              generation gen: Int) async throws {
-        let parts = input.willPaste(text) ? [text] : Self.focusParts(of: text)
+        let pastes = input.willPaste(text)
+        let parts = pastes ? [text] : Self.focusParts(of: text)
         var field = firstField
         for (index, part) in parts.enumerated() {
             if index > 0 {
@@ -684,11 +696,51 @@ final class ActionExecutor: ActionExecuting {
                 announce(action, Self.typeDescription(part, into: field))
                 try await checkPasswordField(field, generation: gen)
             }
+            // The part ends with its Return: check what it would press first. (A paste inserts newlines
+            // as text and presses nothing.)
+            if !pastes, part.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
+                try await checkLiveKeyTarget("return", generation: gen)
+            }
             await prepareKeyboard()
             try Task.checkCancellation()
             await input.type(part)
         }
         await settle(Self.typeSettle)
+    }
+
+    /// Presses `combos` in order, checking the live target (`checkLiveKeyTarget`) right before each
+    /// unmodified Return or Space, after the keys before it have been pressed.
+    private func pressCheckingLiveTargets(_ combos: [KeyCombo], generation gen: Int) async throws {
+        var pending: [KeyCombo] = []
+        for combo in combos {
+            if LiveKeyCheck.isGuarded(combo) {
+                if !pending.isEmpty {
+                    await input.press(pending)
+                    pending.removeAll()
+                    await settle(Self.keySettle) // let the focus follow the keys before reading it
+                    try Task.checkCancellation()
+                }
+                try await checkLiveKeyTarget(combo.key, generation: gen)
+            }
+            pending.append(combo)
+        }
+        await input.press(pending)
+    }
+
+    /// Asks before Return or Space (`key`) when what it would press now is a Send / Delete-style button,
+    /// or a button accepting a warning in its sheet or dialog (`LiveKeyCheck`). The risk gate judged the
+    /// screen from when the batch was sent; this sees a sheet an earlier command just opened and the
+    /// window's default button. A target that can't be read asks nothing here (the gate's check stands),
+    /// and an approved `confirm` or identical question right before covers it.
+    private func checkLiveKeyTarget(_ key: String, generation gen: Int) async throws {
+        guard let target = await ActuationAX.keyTarget(for: key) else { return }
+        try Task.checkCancellation()
+        let appName = NSWorkspace.shared.frontmostApplication?.localizedName ?? "the app"
+        guard let question = LiveKeyCheck.question(key: key, target: target, appName: appName) else { return }
+        if let confirm = precedingConfirm, question.isCovered(byConfirm: confirm) { return }
+        try await requireExactApproval(question.text, generation: gen)
+        await prepareKeyboard() // a question takes the keyboard
+        try Task.checkCancellation()
     }
 
     /// The focus after typing `part`, which ended with Tabs or Returns. When the keys probably
@@ -745,7 +797,9 @@ final class ActionExecutor: ActionExecuting {
 
     // MARK: - Targets
 
-    private func resolve(_ target: Target) throws -> ResolvedTarget {
+    /// Where `target` is now. With `requireEnabled` (clicks and `set`), a button or field whose live
+    /// state says it is disabled is refused: acting on it would do nothing.
+    private func resolve(_ target: Target, requireEnabled: Bool = false) throws -> ResolvedTarget {
         switch target {
         case .element(let id):
             guard let element = resolver.resolve(elementID: id), let frame = currentFrame(of: element) else {
@@ -754,7 +808,7 @@ final class ActionExecutor: ActionExecuting {
             guard let point = Self.onScreenPoint(in: frame) else {
                 throw ExecutorError.failed("#\(id) is off screen; scroll it into view or look again")
             }
-            try verify(element, id: id, at: point)
+            try verify(element, id: id, at: point, requireEnabled: requireEnabled)
             return ResolvedTarget(point: point, element: element)
         case .point(let canvasPoint):
             let point = resolver.currentCanvas.toScreen(canvasPoint)
@@ -766,11 +820,17 @@ final class ActionExecutor: ActionExecuting {
     }
 
     /// Refuses to act on `#id` when it is no longer what the model saw: its role changed, its label changed in
-    /// a way that matters (a "Cancel" that became "Delete": the risk gate judged the old label), or another
-    /// window or app now covers it (the click would land on that instead). Reads that fail are not refusals.
-    private func verify(_ element: ResolvedElement, id: Int, at point: CGPoint) throws {
+    /// a way that matters (a "Cancel" that became "Delete": the risk gate judged the old label), it is a
+    /// disabled button or field (with `requireEnabled`), or another window, sheet or app now covers it (the
+    /// click would land on that instead). Reads that fail are not refusals.
+    private func verify(_ element: ResolvedElement, id: Int, at point: CGPoint, requireEnabled: Bool) throws {
         guard let axElement = element.axElement else { return }
         if let live = ActuationAX.identity(of: axElement) {
+            if requireEnabled,
+               let refusal = ElementCheck.disabledRefusal(role: live.role ?? element.info.role, enabled: live.enabled,
+                                                          id: id, label: live.label ?? element.info.label) {
+                throw ExecutorError.failed(refusal)
+            }
             if let role = live.role, !role.isEmpty, !element.info.role.isEmpty, role != element.info.role {
                 throw ExecutorError.failed("#\(id) changed since you looked (it is now a different kind of element); look again")
             }
@@ -784,6 +844,8 @@ final class ActionExecutor: ActionExecuting {
             throw ExecutorError.failed("#\(id) is covered by \(name); look again")
         case .coveredByWindow(let title):
             throw ExecutorError.failed("#\(id) is covered by \(title.map { "the window “\($0.truncatedForDisplay(30))”" } ?? "another window"); look again")
+        case .coveredBySheet:
+            throw ExecutorError.failed("#\(id) is behind an open sheet; use the sheet's buttons or close it, then look again")
         case .clear, .unknown:
             return
         }

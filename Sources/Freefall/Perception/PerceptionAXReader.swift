@@ -189,6 +189,12 @@ private final class PerceptionAXTraversal {
     private static let maxLabelOwnerDistance = 3
     /// Rows are grouped into one reading line when their centers are this close vertically.
     private static let lineTolerance: CGFloat = 8
+    /// Of `maxElements`, how many sheet, dialog and popover elements are kept before the rest gets a turn.
+    private static let maxLayerElements = 120
+    /// Texts kept per sheet or dialog for its dialog text (it is cut at 200 characters anyway).
+    private static let maxDialogTexts = 40
+    /// Parents walked up from the focused element looking for the sheet or web dialog it is in.
+    private static let maxLayerAncestorHops = 16
 
     private enum Context { case window, menuBar, menu }
 
@@ -200,7 +206,7 @@ private final class PerceptionAXTraversal {
         case auxiliaryWindow
     }
 
-    private enum Tier: Int { case interactive, structure, text }
+    private typealias Tier = ElementSelection.Tier
 
     private struct Item {
         var element: AXUIElement
@@ -219,6 +225,10 @@ private final class PerceptionAXTraversal {
         var filter: Filter
         /// Read with the light batch (a scroll area's content: often a text area or a big table).
         var lightRead: Bool
+        /// The menu, popover, sheet or dialog this element is in.
+        var layer: ElementLayer?
+        /// Index in `dialogs` of the sheet, dialog or popover whose text this element belongs to.
+        var dialogIndex: Int?
     }
 
     private struct Candidate {
@@ -236,6 +246,14 @@ private final class PerceptionAXTraversal {
         var inOpenMenu: Bool
         var tier: Tier
         var needsLabel: Bool
+        var layer: ElementLayer?
+        var dialogIndex: Int?
+    }
+
+    /// The title and texts of one sheet, dialog or popover, gathered while walking it.
+    private struct DialogTexts {
+        var title: String?
+        var texts: [String] = []
     }
 
     /// AX elements compared by identity (CFEqual), for cycle and duplicate protection.
@@ -244,11 +262,6 @@ private final class PerceptionAXTraversal {
 
         static func == (lhs: ElementKey, rhs: ElementKey) -> Bool { CFEqual(lhs.element, rhs.element) }
         func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
-    }
-
-    private struct DedupeKey: Hashable {
-        let label: String
-        let x: Int, y: Int, width: Int, height: Int
     }
 
     private let state: PerceptionAXAppState
@@ -262,6 +275,11 @@ private final class PerceptionAXTraversal {
 
     private var queue: [Item] = []
     private var head = 0
+    /// Elements inside a menu, popover, sheet or dialog, walked before `queue`: once one is found its
+    /// subtree is read first, so a long page behind it can't use up the budget.
+    private var layerQueue: [Item] = []
+    private var layerHead = 0
+    private var dialogs: [DialogTexts] = []
     private var seen = Set<ElementKey>()
     private var candidates: [Candidate] = []
     private var visits = 0
@@ -291,13 +309,17 @@ private final class PerceptionAXTraversal {
         visits >= Self.maxVisits || DispatchTime.now().uptimeNanoseconds >= deadline || cancel.isCancelled
     }
 
-    /// Open menus first (they are modal), then the menu bar, the focused window and any dialogs.
+    /// Open menus first (they are modal), then the menu bar, the sheet or web dialog holding the focus,
+    /// the focused window and any dialogs.
     private func seedRoots() {
         for child in state.looseChildren {
             enqueue(child, depth: 0, clip: screensUnion, rootBounds: screensUnion, context: .menu, filter: .menusOnly)
         }
         if let menuBar = state.menuBar {
             enqueue(menuBar, depth: 0, clip: screensUnion, rootBounds: screensUnion, context: .menuBar)
+        }
+        if let layer = layerAroundFocus() {
+            enqueue(layer, depth: 0, clip: display, rootBounds: display, context: .window)
         }
         if let window = state.focusedWindow {
             enqueue(window, preread: state.focusedWindowNode, depth: 0, clip: display, rootBounds: display, context: .window)
@@ -307,28 +329,73 @@ private final class PerceptionAXTraversal {
         }
     }
 
+    /// The sheet, popover or web dialog the focused element is in (at most `maxLayerAncestorHops`
+    /// parents up, stopping at a window or web page), so it is read first even on a deep web page.
+    /// A dialog window is the focused window itself and needs no help.
+    private func layerAroundFocus() -> AXUIElement? {
+        guard var current = state.focusedElement else { return nil }
+        let attributes = PerceptionAX.ancestorAttributeNames as CFArray
+        for _ in 0..<Self.maxLayerAncestorHops {
+            guard !budgetExhausted else { return nil }
+            let (values, error) = PerceptionAX.copyValues(current, attributes)
+            visits += 1
+            if error == .cannotComplete { timeouts += 1 }
+            guard error == .success else { return nil }
+            func slot(_ slot: PerceptionAX.AncestorSlot) -> CFTypeRef? {
+                slot.rawValue < values.count ? values[slot.rawValue] : nil
+            }
+            let role = PerceptionAX.string(slot(.role), limit: 64) ?? ""
+            if role == "AXWindow" || role == "AXApplication" || role == "AXWebArea" { return nil }
+            let layer = ElementLayers.layer(role: role, subrole: PerceptionAX.string(slot(.subrole), limit: 64))
+            if let layer, layer != .menu { return current }
+            guard let parent = PerceptionAX.element(slot(.parent)) else { return nil }
+            current = parent
+        }
+        return nil
+    }
+
     private func enqueue(_ element: AXUIElement, preread: PerceptionAXNode? = nil, depth: Int, clip: CGRect,
                          rootBounds: CGRect, parentLabel: String = "", labelOwner: Int? = nil,
-                         ownerDistance: Int = 0, context: Context, filter: Filter = .none, lightRead: Bool = false) {
-        guard queue.count - head < Self.maxQueued else {
+                         ownerDistance: Int = 0, context: Context, filter: Filter = .none, lightRead: Bool = false,
+                         layer: ElementLayer? = nil, dialogIndex: Int? = nil) {
+        guard queue.count - head + layerQueue.count - layerHead < Self.maxQueued else {
             truncated = true
             return
         }
         guard seen.insert(ElementKey(element: element)).inserted else { return }
-        queue.append(Item(element: element, preread: preread, depth: depth, clip: clip, rootBounds: rootBounds,
-                          parentLabel: parentLabel, labelOwner: labelOwner, ownerDistance: ownerDistance,
-                          context: context, filter: filter, lightRead: lightRead))
+        let item = Item(element: element, preread: preread, depth: depth, clip: clip, rootBounds: rootBounds,
+                        parentLabel: parentLabel, labelOwner: labelOwner, ownerDistance: ownerDistance,
+                        context: context, filter: filter, lightRead: lightRead, layer: layer, dialogIndex: dialogIndex)
+        if layer != nil {
+            layerQueue.append(item)
+        } else {
+            queue.append(item)
+        }
     }
 
+    /// The next element to read: layer elements first, then the rest in breadth-first order.
+    private func nextItem() -> Item? {
+        if layerHead < layerQueue.count {
+            layerHead += 1
+            return layerQueue[layerHead - 1]
+        }
+        if head < queue.count {
+            head += 1
+            return queue[head - 1]
+        }
+        return nil
+    }
+
+    private var hasQueuedItems: Bool { layerHead < layerQueue.count || head < queue.count }
+
     private func walk() {
-        while head < queue.count {
+        while hasQueuedItems {
             // Repeated timeouts mean the app stopped answering; don't burn the budget on it.
             if budgetExhausted || timeouts >= Self.maxTimeouts {
                 truncated = true
                 break
             }
-            let item = queue[head]
-            head += 1
+            guard let item = nextItem() else { break }
             let node: PerceptionAXNode
             if let preread = item.preread {
                 node = preread
@@ -398,6 +465,17 @@ private final class PerceptionAXTraversal {
         }
 
         let ownLabel = PerceptionAX.label(of: node)
+        // A menu, popover, sheet or dialog: everything below is in it. A sheet, dialog or popover
+        // also gathers its texts, so its buttons can be judged by what it says.
+        var layer = item.layer
+        var dialogIndex = item.dialogIndex
+        if let ownLayer = ElementLayers.layer(role: role, subrole: node.subrole) {
+            layer = ownLayer
+            if ownLayer != .menu {
+                dialogs.append(DialogTexts(title: ownLabel.isEmpty ? nil : ownLabel))
+                dialogIndex = dialogs.count - 1
+            }
+        }
         // A light read left out the value and the children: fetch only what this node shows.
         var childrenPending = node.isPartial
         if node.isPartial {
@@ -417,7 +495,7 @@ private final class PerceptionAXTraversal {
         var newOwner: Int?
 
         if role == "AXStaticText" {
-            handleText(item, node, visibleFrame: visibleFrame, focused: focused)
+            handleText(item, node, visibleFrame: visibleFrame, focused: focused, layer: layer)
             return
         } else if PerceptionAX.isInteractive(role: role, subrole: node.subrole) {
             guard let frame = visibleFrame else { return }
@@ -437,7 +515,8 @@ private final class PerceptionAXTraversal {
                           value: PerceptionAX.valueRoles.contains(role) ? node.value : nil,
                           frame: frame, enabled: node.enabled, focused: focused, selected: node.selected,
                           isMenuBarItem: item.context == .menuBar && role == "AXMenuBarItem",
-                          inOpenMenu: inMenu, tier: .interactive, needsLabel: false))
+                          inOpenMenu: inMenu, tier: .interactive, needsLabel: false,
+                          layer: layer, dialogIndex: dialogIndex))
             switch role {
             case "AXMenuBarItem", "AXMenuItem":
                 // Only a selected (highlighted) entry has its menu or submenu open.
@@ -456,7 +535,8 @@ private final class PerceptionAXTraversal {
                     let index = add(Candidate(element: item.element, role: role, subrole: node.subrole,
                                               label: ownLabel, value: nil, frame: frame, enabled: node.enabled,
                                               focused: focused, selected: node.selected, isMenuBarItem: false,
-                                              inOpenMenu: inMenu, tier: .structure, needsLabel: ownLabel.isEmpty))
+                                              inOpenMenu: inMenu, tier: .structure, needsLabel: ownLabel.isEmpty,
+                                              layer: layer, dialogIndex: dialogIndex))
                     if ownLabel.isEmpty { newOwner = index }
                 }
             case "AXCell":
@@ -469,7 +549,7 @@ private final class PerceptionAXTraversal {
                         add(Candidate(element: item.element, role: role, subrole: node.subrole, label: text,
                                       value: nil, frame: frame, enabled: node.enabled, focused: focused,
                                       selected: node.selected, isMenuBarItem: false, inOpenMenu: inMenu,
-                                      tier: .structure, needsLabel: false))
+                                      tier: .structure, needsLabel: false, layer: layer, dialogIndex: dialogIndex))
                     }
                 }
             case "AXImage":
@@ -477,7 +557,7 @@ private final class PerceptionAXTraversal {
                     add(Candidate(element: item.element, role: role, subrole: node.subrole, label: ownLabel,
                                   value: nil, frame: frame, enabled: node.enabled, focused: focused,
                                   selected: node.selected, isMenuBarItem: false, inOpenMenu: inMenu,
-                                  tier: .structure, needsLabel: false))
+                                  tier: .structure, needsLabel: false, layer: layer, dialogIndex: dialogIndex))
                 }
             default:
                 break
@@ -514,7 +594,8 @@ private final class PerceptionAXTraversal {
         for child in children {
             enqueue(child, depth: item.depth + 1, clip: childClip, rootBounds: item.rootBounds,
                     parentLabel: parentLabel, labelOwner: owner, ownerDistance: distance,
-                    context: context, filter: childFilter, lightRead: lightChildren)
+                    context: context, filter: childFilter, lightRead: lightChildren,
+                    layer: layer, dialogIndex: dialogIndex)
         }
     }
 
@@ -545,9 +626,15 @@ private final class PerceptionAXTraversal {
         return PerceptionAX.copyElements(element, attribute: "AXChildren", maxCount: Self.maxQueued).elements
     }
 
-    private func handleText(_ item: Item, _ node: PerceptionAXNode, visibleFrame: CGRect?, focused: Bool) {
+    private func handleText(_ item: Item, _ node: PerceptionAXNode, visibleFrame: CGRect?, focused: Bool,
+                            layer: ElementLayer?) {
         let text = PerceptionAX.clean(node.value ?? node.title ?? node.detail ?? "")
         guard PerceptionAX.isMeaningful(text) else { return }
+        // Before the label and duplicate checks below: a sheet's message often labels a row or repeats
+        // its title, and must still count as what the sheet says.
+        if let index = item.dialogIndex, dialogs[index].texts.count < Self.maxDialogTexts {
+            dialogs[index].texts.append(text)
+        }
         if let owner = item.labelOwner, candidates[owner].label.isEmpty {
             candidates[owner].label = text
             return
@@ -555,7 +642,8 @@ private final class PerceptionAXTraversal {
         guard let frame = visibleFrame, !isDuplicate(text, item) else { return }
         add(Candidate(element: item.element, role: node.role, subrole: node.subrole, label: text, value: nil,
                       frame: frame, enabled: node.enabled, focused: focused, selected: node.selected,
-                      isMenuBarItem: false, inOpenMenu: item.context == .menu, tier: .text, needsLabel: false))
+                      isMenuBarItem: false, inOpenMenu: item.context == .menu, tier: .text, needsLabel: false,
+                      layer: layer, dialogIndex: item.dialogIndex))
     }
 
     /// Repeats the nearest labeled ancestor, or the row/heading this text belongs to.
@@ -619,7 +707,7 @@ private final class PerceptionAXTraversal {
         add(Candidate(element: element, role: node.role, subrole: node.subrole, label: PerceptionAX.label(of: node),
                       value: PerceptionAX.valueRoles.contains(node.role) ? node.value : nil, frame: visible,
                       enabled: node.enabled, focused: true, selected: node.selected, isMenuBarItem: false,
-                      inOpenMenu: false, tier: .interactive, needsLabel: false))
+                      inOpenMenu: false, tier: .interactive, needsLabel: false, layer: nil, dialogIndex: nil))
     }
 
     @discardableResult
@@ -640,53 +728,34 @@ private final class PerceptionAXTraversal {
             openMenu.removeSubrange(Self.maxOpenMenuItems...)
             truncated = true
         }
-        let rest = Self.readingOrder(pool.filter { !$0.inOpenMenu && !$0.isMenuBarItem })
+        // Sheets, dialogs and popovers come next, ahead of the window behind them (`ElementSelection`).
+        let others = pool.filter { !$0.inOpenMenu && !$0.isMenuBarItem }
+        let rest = Self.readingOrder(others.filter { $0.layer != nil }) + Self.readingOrder(others.filter { $0.layer == nil })
 
-        // Fill the remaining budget by priority: focused, interactive, structure, then a few texts.
-        var budget = max(0, Self.maxElements - menuBar.count - openMenu.count)
-        var chosen = [Bool](repeating: false, count: rest.count)
-        var dedupe = Set<DedupeKey>()
-        var staticTexts = 0
-        let passes: [(Candidate) -> Bool] = [
-            { $0.focused },
-            { $0.tier == .interactive },
-            { $0.tier == .structure },
-            { $0.tier == .text },
-        ]
-        selection: for pass in passes {
-            for index in rest.indices where !chosen[index] && pass(rest[index]) {
-                let candidate = rest[index]
-                guard budget > 0 else {
-                    truncated = true
-                    break selection
-                }
-                if candidate.tier == .text, !candidate.focused {
-                    guard staticTexts < Self.maxStaticTexts else {
-                        truncated = true
-                        break selection
-                    }
-                }
-                let key = DedupeKey(label: candidate.label.lowercased(),
-                                    x: Int(candidate.frame.minX.rounded()), y: Int(candidate.frame.minY.rounded()),
-                                    width: Int(candidate.frame.width.rounded()), height: Int(candidate.frame.height.rounded()))
-                guard dedupe.insert(key).inserted else { continue }
-                chosen[index] = true
-                budget -= 1
-                if candidate.tier == .text { staticTexts += 1 }
-            }
-        }
+        // Fill the remaining budget by priority: layer elements, then focused, interactive, structure, a few texts.
+        let selection = ElementSelection.choose(
+            rest.map { ElementSelection.Entry(layered: $0.layer != nil, focused: $0.focused, tier: $0.tier,
+                                              label: $0.label, frame: $0.frame) },
+            budget: Self.maxElements - menuBar.count - openMenu.count,
+            layerBudget: Self.maxLayerElements, maxTexts: Self.maxStaticTexts)
+        if selection.truncated { truncated = true }
 
-        var ordered = menuBar + openMenu
-        ordered.reserveCapacity(ordered.count + rest.count)
-        for index in rest.indices where chosen[index] {
-            ordered.append(rest[index])
+        let ordered = menuBar + openMenu + selection.chosen.map { rest[$0] }
+        var dialogTexts: [Int: String?] = [:]
+        func dialogText(_ index: Int?) -> String? {
+            guard let index else { return nil }
+            if let cached = dialogTexts[index] { return cached }
+            let text = ElementLayers.dialogText(title: dialogs[index].title, texts: dialogs[index].texts)
+            dialogTexts[index] = text
+            return text
         }
         let elements = ordered.enumerated().map { offset, candidate in
             PerceptionAXElement(
                 info: UIElementInfo(id: offset + 1, role: candidate.role, subrole: candidate.subrole,
                                     label: candidate.label, value: candidate.value, frame: candidate.frame,
                                     enabled: candidate.enabled, focused: candidate.focused,
-                                    selected: candidate.selected, isMenuBarItem: candidate.isMenuBarItem),
+                                    selected: candidate.selected, isMenuBarItem: candidate.isMenuBarItem,
+                                    layer: candidate.layer, dialog: dialogText(candidate.dialogIndex)),
                 element: candidate.element)
         }
         return PerceptionAXResult(elements: elements, truncated: truncated)

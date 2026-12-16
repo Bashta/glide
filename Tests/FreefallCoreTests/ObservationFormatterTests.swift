@@ -137,4 +137,46 @@ final class ObservationFormatterTests: XCTestCase {
         XCTAssertTrue(text.contains("elements: unavailable (Accessibility permission missing)"))
         XCTAssertFalse(text.contains("#1 button"))
     }
+
+    // MARK: Layers
+
+    func testLayerSuffixAndHeader() {
+        var delete = element(2, "AXButton", label: "Delete", frame: CGRect(x: 600, y: 300, width: 80, height: 20))
+        delete.layer = .sheet
+        delete.dialog = "Delete 3 items? This cannot be undone."
+        var behind = element(3, "AXButton", label: "Delete", frame: CGRect(x: 10, y: 10, width: 60, height: 20))
+        behind.layer = nil
+        var item = element(4, "AXMenuItem", label: "Copy", frame: CGRect(x: 10, y: 40, width: 60, height: 20))
+        item.layer = .menu
+        let obs = ScreenObservation(appName: "Finder", canvas: canvas, elements: [delete, behind, item])
+        let lines = ObservationFormatter.format(obs).components(separatedBy: "\n")
+        XCTAssertTrue(lines.contains("#2 button \"Delete\" @640,310 (in sheet)"))
+        XCTAssertTrue(lines.contains("#3 button \"Delete\" @40,20"))
+        XCTAssertTrue(lines.contains("#4 menuitem \"Copy\" @40,50"), "a menu item is plainly in a menu")
+        XCTAssertTrue(lines.contains("open sheet: \"Delete 3 items? This cannot be undone.\""))
+        let header = lines.firstIndex { $0.hasPrefix("open sheet:") }!
+        XCTAssertLessThan(header, lines.firstIndex(of: "elements:")!)
+    }
+
+    func testNoSuffixWhenEverythingIsInOneLayer() {
+        var ok = element(1, "AXButton", label: "OK")
+        ok.layer = .dialog
+        ok.dialog = String(repeating: "Long alert text ", count: 20)
+        var cancel = element(2, "AXButton", label: "Cancel", frame: CGRect(x: 200, y: 100, width: 40, height: 20))
+        cancel.layer = .dialog
+        let text = ObservationFormatter.format(ScreenObservation(appName: "App", canvas: canvas, elements: [ok, cancel]))
+        XCTAssertFalse(text.contains("(in dialog)"), "a dialog window has nothing behind it to tell apart")
+        let header = text.components(separatedBy: "\n").first { $0.hasPrefix("open dialog: ") }
+        XCTAssertNotNil(header)
+        XCTAssertLessThanOrEqual(header!.count, "open dialog: \"\"".count + ObservationFormatter.layerHeaderLimit)
+    }
+
+    func testFingerprintNoticesALayerChange() {
+        let buttons = (1...3).map { element($0, "AXButton", label: "B\($0)", frame: CGRect(x: 10, y: 30 * $0, width: 40, height: 20)) }
+        let before = ScreenObservation(appName: "App", canvas: canvas, elements: buttons)
+        var layered = buttons
+        layered[0].layer = .popover
+        let after = ScreenObservation(appName: "App", canvas: canvas, elements: layered)
+        XCTAssertNotEqual(ScreenFingerprint.of(before), ScreenFingerprint.of(after))
+    }
 }

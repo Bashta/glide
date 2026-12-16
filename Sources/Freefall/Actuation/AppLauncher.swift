@@ -424,13 +424,6 @@ final class AppLauncher {
 
     // MARK: - Web pages in the current tab
 
-    /// Browsers whose address bar is focused by ⌘L.
-    private static let browserBundleIDs: Set<String> = [
-        "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "com.google.Chrome.canary",
-        "company.thebrowser.Browser", "com.brave.Browser", "com.microsoft.edgemac", "org.mozilla.firefox",
-        "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "app.zen-browser.zen", "org.chromium.Chromium",
-    ]
-
     /// The web page `target` names (`https://…` or a bare domain such as `youtube.com`), or nil.
     static func webURL(for target: String) -> URL? {
         let query = target.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`“”‘’")))
@@ -441,12 +434,12 @@ final class AppLauncher {
         return bareDomainURL(from: query)
     }
 
-    /// The frontmost app when it is a browser with a window open, so a web page can load in its
-    /// current tab (⌘L, address, Return) like a person would, instead of `NSWorkspace.open`
-    /// adding a new tab, possibly in another browser, for every page.
+    /// The frontmost app when it is a browser (`KnownApps.browserBundleIDs`) with a window open, so a
+    /// web page can load in its current tab (⌘L, address, Return) like a person would, instead of
+    /// `NSWorkspace.open` adding a new tab, possibly in another browser, for every page.
     static func frontmostBrowserWithWindow() -> FrontBrowser? {
         guard let app = NSWorkspace.shared.frontmostApplication,
-              let bundleID = app.bundleIdentifier, browserBundleIDs.contains(bundleID) else { return nil }
+              let bundleID = app.bundleIdentifier, KnownApps.browserBundleIDs.contains(bundleID) else { return nil }
         let element = AXUIElementCreateApplication(app.processIdentifier)
         var window: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &window) == .success,

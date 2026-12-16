@@ -170,6 +170,133 @@ final class RiskGateTests: XCTestCase {
         XCTAssertEqual(RiskGate.question(for: click(.element(1)), screen: s, openedApp: nil), q(click(.element(1))).text)
     }
 
+    // MARK: Dialog-scoped warnings
+
+    private func inDialog(_ id: Int, _ label: String, _ dialog: String, role: String = "AXButton") -> UIElementInfo {
+        UIElementInfo(id: id, role: role, label: label, frame: CGRect(x: 0, y: 0, width: 60, height: 20),
+                      layer: .sheet, dialog: dialog)
+    }
+
+    func testButtonsAcceptingAWarningInTheirOwnDialogAsk() {
+        let deleteText = "Delete 3 items? This cannot be undone."
+        let replaceText = "“a.txt” already exists. Do you want to replace it?"
+        let s = screen(app: "Finder", bundleID: "com.apple.finder", [
+            inDialog(1, "Yes, delete it", deleteText), inDialog(2, "Cancel", deleteText),
+            inDialog(3, "Replace", replaceText), inDialog(4, "Keep Both", replaceText), inDialog(5, "Stop", replaceText),
+            inDialog(6, "Don't Delete", deleteText), inDialog(7, "OK", deleteText),
+        ])
+        func question(_ id: Int) -> String? { RiskGate.question(for: click(.element(id)), screen: s, openedApp: nil) }
+        XCTAssertEqual(question(1), "Click “Yes, delete it” in Finder? The dialog says “Delete 3 items? This cannot be undone.”.")
+        XCTAssertNil(question(2), "Cancel backs out")
+        XCTAssertNotNil(question(3), "Replace accepts the overwrite")
+        XCTAssertNil(question(4), "Keep Both backs out")
+        XCTAssertNil(question(5), "Stop isn't a confirm or a destructive verb")
+        XCTAssertNil(question(6), "Don't Delete backs out")
+        XCTAssertNotNil(question(7))
+    }
+
+    func testSavingInACloseSheetDoesNotAsk() {
+        let text = "Do you want to save the changes made to the document? Your changes will be lost if you don't save them."
+        let s = screen(app: "TextEdit", bundleID: "com.apple.TextEdit", [inDialog(1, "Save", text), inDialog(2, "Revert Changes", text)])
+        XCTAssertNil(RiskGate.question(for: click(.element(1)), screen: s, openedApp: nil))
+    }
+
+    func testDialogTextReplacesTheWholeScreenScan() {
+        let s = screen(app: "System Settings", bundleID: "com.apple.systempreferences", [
+            element(1, "Delete all of your data and settings", role: "AXStaticText"),
+            inDialog(2, "OK", "Software Update is available"),
+            element(3, "OK"),
+        ])
+        XCTAssertNil(RiskGate.question(for: click(.element(2)), screen: s, openedApp: nil),
+                     "only the button's own dialog counts")
+        let q = RiskGate.question(for: click(.element(3)), screen: s, openedApp: nil)
+        XCTAssertTrue(q?.hasPrefix("Click “OK” in System Settings? The screen says") ?? false,
+                      "without dialog text the whole screen still counts: \(q ?? "nil")")
+    }
+
+    func testReturnOnAFocusedConfirmInAWarningDialogAsks() {
+        var ok = inDialog(1, "OK", "Erase this disk? This cannot be undone.")
+        ok.focused = true
+        let s = screen(app: "Disk Utility", bundleID: "com.apple.DiskUtility", [ok])
+        XCTAssertEqual(RiskGate.question(for: .key([KeyCombo(key: "space")]), screen: s, openedApp: nil),
+                       "Press “OK” in Disk Utility? The dialog says “Erase this disk? This cannot be undone.”.")
+    }
+
+    // MARK: Return and Space at execution
+
+    private func live(_ role: String, _ label: String, enabled: Bool = true) -> UIElementInfo {
+        UIElementInfo(id: 0, role: role, label: label, frame: .zero, enabled: enabled)
+    }
+
+    func testLiveReturnChecksTheDefaultButton() {
+        let emptyTrash = live("AXButton", "Empty Trash")
+        func question(_ key: String, focused: UIElementInfo?, defaultButton: UIElementInfo?, text: String? = nil) -> String? {
+            LiveKeyCheck.question(key: key, target: LiveKeyCheck.Target(focused: focused, defaultButton: defaultButton,
+                                                                         containerText: text),
+                                  appName: "Finder")?.text
+        }
+        XCTAssertEqual(question("return", focused: live("AXTextField", "Name"), defaultButton: emptyTrash),
+                       "Press Return in Finder? It clicks “Empty Trash”, the default button.")
+        XCTAssertNotNil(question("keypadenter", focused: nil, defaultButton: emptyTrash), "nothing focused")
+        XCTAssertNil(question("return", focused: live("AXTextArea", "Notes"), defaultButton: emptyTrash),
+                     "Return types a newline in a text area")
+        XCTAssertNil(question("return", focused: nil, defaultButton: live("AXButton", "Empty Trash", enabled: false)),
+                     "a disabled default button doesn't take Return")
+        XCTAssertNil(question("space", focused: live("AXButton", "Cancel"), defaultButton: live("AXButton", "Delete")),
+                     "Space presses the focused button only")
+        XCTAssertEqual(question("space", focused: live("AXButton", "Delete"), defaultButton: nil),
+                       "Press “Delete” in Finder? It's the focused button.")
+        XCTAssertNotNil(question("return", focused: live("AXButton", "Cancel"), defaultButton: live("AXButton", "Delete")),
+                        "AppKit sends Return to the default button even when another button has focus")
+        XCTAssertNotNil(question("return", focused: nil, defaultButton: live("AXButton", "OK"), text: "This cannot be undone"))
+        XCTAssertNil(question("return", focused: nil, defaultButton: live("AXButton", "OK"), text: "Your file was saved"))
+        XCTAssertNil(question("return", focused: nil, defaultButton: live("AXButton", "OK")), "no text read: labels only")
+        XCTAssertNil(question("return", focused: live("AXTextField", "Search"), defaultButton: nil))
+        XCTAssertNil(question("return", focused: live("AXTextField", "Send a message"), defaultButton: live("AXButton", "Save")),
+                     "a field's placeholder is not a button")
+    }
+
+    func testLiveKeyCheckReadsTextsOnlyWhenTheyMatter() {
+        XCTAssertTrue(LiveKeyCheck.needsContainerText(key: "return", focused: live("AXTextField", "Name"),
+                                                      defaultButton: live("AXButton", "OK")))
+        XCTAssertFalse(LiveKeyCheck.needsContainerText(key: "return", focused: live("AXTextField", "Name"),
+                                                       defaultButton: live("AXButton", "Save")))
+        XCTAssertFalse(LiveKeyCheck.needsContainerText(key: "return", focused: live("AXTextField", "Name"), defaultButton: nil))
+        XCTAssertFalse(LiveKeyCheck.needsContainerText(key: "return", focused: nil, defaultButton: live("AXButton", "Delete")),
+                       "already risky by its label")
+        XCTAssertFalse(LiveKeyCheck.needsContainerText(key: "space", focused: nil, defaultButton: live("AXButton", "OK")))
+        XCTAssertTrue(LiveKeyCheck.isGuarded(KeyCombo(key: "return")))
+        XCTAssertTrue(LiveKeyCheck.isGuarded(KeyCombo(key: "space")))
+        XCTAssertFalse(LiveKeyCheck.isGuarded(KeyCombo(modifiers: [.shift], key: "return")))
+        XCTAssertFalse(LiveKeyCheck.isGuarded(KeyCombo(key: "tab")))
+    }
+
+    func testAConfirmOrTheSameQuestionCoversTheLiveCheck() {
+        let target = LiveKeyCheck.Target(focused: live("AXButton", "Delete"), defaultButton: nil)
+        let question = LiveKeyCheck.question(key: "space", target: target, appName: "Finder")!
+        XCTAssertTrue(question.isCovered(byConfirm: "Press “Delete” in Finder? It's the focused button."))
+        XCTAssertTrue(question.isCovered(byConfirm: "Delete the three files?"))
+        XCTAssertFalse(question.isCovered(byConfirm: "Open settings?"))
+        let warning = LiveKeyCheck.question(key: "return", target: LiveKeyCheck.Target(
+            focused: nil, defaultButton: live("AXButton", "OK"), containerText: "This cannot be undone"), appName: "Finder")!
+        XCTAssertFalse(warning.isCovered(byConfirm: "Click OK?"), "a warning is covered only by the same question")
+        XCTAssertTrue(warning.isCovered(byConfirm: warning.text))
+    }
+
+    // MARK: Disabled controls
+
+    func testDisabledButtonsAndFieldsAreRefused() {
+        let refusal = ElementCheck.disabledRefusal(role: "AXButton", enabled: false, id: 4, label: "Save")
+        XCTAssertEqual(refusal?.hasPrefix("#4 “Save” is disabled"), true, refusal ?? "nil")
+        XCTAssertNotNil(ElementCheck.disabledRefusal(role: "AXTextField", enabled: false, id: 2, label: ""))
+        XCTAssertNotNil(ElementCheck.disabledRefusal(role: "AXMenuItem", enabled: false, id: 2, label: "Paste"))
+        XCTAssertNil(ElementCheck.disabledRefusal(role: "AXButton", enabled: true, id: 4, label: "Save"))
+        XCTAssertNil(ElementCheck.disabledRefusal(role: "AXButton", enabled: nil, id: 4, label: "Save"), "unknown state passes")
+        XCTAssertNil(ElementCheck.disabledRefusal(role: nil, enabled: false, id: 4, label: "Save"))
+        XCTAssertNil(ElementCheck.disabledRefusal(role: "AXRow", enabled: false, id: 4, label: "Inbox"),
+                     "rows and groups often report disabled while still selectable")
+    }
+
     func testOnlyAConfirmAboutAPasswordCoversPasswordFields() {
         XCTAssertTrue(PasswordCheck.confirmCovers("Type your password into the login field?"))
         XCTAssertFalse(PasswordCheck.confirmCovers("Fill in the form?"))

@@ -285,11 +285,13 @@ enum ActuationAX {
 // MARK: - Re-checking a target
 
 extension ActuationAX {
-    /// An element's role and name as it is now.
+    /// An element's role, name and enabled state as it is now.
     struct Identity {
         var role: String?
         var title: String?
         var description: String?
+        /// `AXEnabled`; nil when the element doesn't report it.
+        var enabled: Bool?
 
         /// The name a person sees: the title, else the description.
         var label: String? {
@@ -300,15 +302,16 @@ extension ActuationAX {
         }
     }
 
-    /// Reads role, title and description in one round trip; nil when the element can't be read.
+    /// Reads role, title, description and enabled state in one round trip; nil when the element can't be read.
     static func identity(of element: AXUIElement) -> Identity? {
         AXUIElementSetMessagingTimeout(element, queryTimeout)
-        let attributes = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute] as CFArray
+        let attributes = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute] as CFArray
         var values: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
-              let list = values as? [AnyObject], list.count == 3 else { return nil }
+              let list = values as? [AnyObject], list.count == 4 else { return nil }
         func string(_ object: AnyObject) -> String? { object as? String }
-        return Identity(role: string(list[0]), title: string(list[1]), description: string(list[2]))
+        return Identity(role: string(list[0]), title: string(list[1]), description: string(list[2]),
+                        enabled: boolValue(list[3]))
     }
 
     /// What is on top at `point` compared with the element about to be clicked.
@@ -316,8 +319,11 @@ extension ActuationAX {
         case clear
         /// Another app's window is on top (a dialog, a notification, a window that moved).
         case coveredByApp(String)
-        /// Another window of the same app is on top (a sheet, a popover, a new window).
+        /// Another window of the same app is on top (a popover, a new window).
         case coveredByWindow(String?)
+        /// A sheet of the target's own window is open and takes the click (a sheet reports its parent
+        /// as its window, so this is told apart by the elements' top-level elements).
+        case coveredBySheet
         /// Couldn't tell (no hit, Freefall's own overlay on top, an element without a window).
         case unknown
     }
@@ -338,7 +344,7 @@ extension ActuationAX {
             return .coveredByApp(name)
         }
         guard let hitWindow = window(of: hit), let targetWindow = window(of: element) else { return .unknown }
-        if CFEqual(hitWindow, targetWindow) { return .clear }
+        if CFEqual(hitWindow, targetWindow) { return isBehindSheet(target: element, hit: hit) ? .coveredBySheet : .clear }
         AXUIElementSetMessagingTimeout(hitWindow, queryTimeout)
         var titleRef: CFTypeRef?
         AXUIElementCopyAttributeValue(hitWindow, kAXTitleAttribute as CFString, &titleRef)
@@ -351,6 +357,155 @@ extension ActuationAX {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &ref) == .success else { return nil }
         return axElement(ref)
+    }
+
+    /// Whether the point hits a sheet while the target is in the window behind it: their top-level
+    /// elements (window, sheet or drawer) differ and the hit's is a sheet. False when a read fails.
+    private static func isBehindSheet(target: AXUIElement, hit: AXUIElement) -> Bool {
+        guard let hitTop = attributeElement(hit, kAXTopLevelUIElementAttribute),
+              let targetTop = attributeElement(target, kAXTopLevelUIElementAttribute),
+              !CFEqual(hitTop, targetTop) else { return false }
+        return stringAttribute(hitTop, kAXRoleAttribute) == kAXSheetRole
+    }
+
+    private static func attributeElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        AXUIElementSetMessagingTimeout(element, queryTimeout)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success else { return nil }
+        return axElement(ref)
+    }
+
+    private static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
+        AXUIElementSetMessagingTimeout(element, queryTimeout)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success else { return nil }
+        return ref as? String
+    }
+
+    /// A boolean attribute value from a batched read (CFBoolean or a number); nil for anything else,
+    /// including the in-place error a batched read gives for an unsupported attribute.
+    private static func boolValue(_ object: AnyObject) -> Bool? {
+        let type = CFGetTypeID(object)
+        if type == CFBooleanGetTypeID() { return CFBooleanGetValue((object as! CFBoolean)) }
+        if type == CFNumberGetTypeID() { return (object as? NSNumber)?.boolValue }
+        return nil
+    }
+}
+
+// MARK: - What Return or Space would press
+
+extension ActuationAX {
+    /// Children of a window looked at for an open sheet.
+    private static let maxSheetSearchChildren = 16
+    /// Elements visited, and texts kept, while reading a sheet's or window's text.
+    private static let maxTextVisits = 60
+    private static let maxTexts = 40
+
+    /// The focused element and the default button of the sheet or window the keys go to, read live
+    /// off the main thread with the short query timeout. The container's text is read only when it
+    /// could change the answer (`LiveKeyCheck.needsContainerText`). Nil when the focus couldn't be
+    /// read (the app didn't answer, AX failed, or Freefall itself has focus): the caller then relies
+    /// on the risk gate's check from when the batch was sent.
+    @MainActor
+    static func keyTarget(for key: String) async -> LiveKeyCheck.Target? {
+        let context = FocusContext.current()
+        return await Task.detached(priority: .userInitiated) { readKeyTarget(context, key: key) }.value
+    }
+
+    private static func readKeyTarget(_ context: FocusContext, key: String) -> LiveKeyCheck.Target? {
+        var focused: UIElementInfo?
+        var container: AXUIElement?
+        switch lookUpFocus(context, timeout: queryTimeout) {
+        case .element(let element):
+            guard let read = readFocusedForKeys(element) else { return nil }
+            focused = read.info
+            container = read.topLevel
+        case .nothing:
+            break
+        case .ownProcess, .timedOut, .failed:
+            return nil
+        }
+        if container == nil, let app = focusedApplication(frontmostPID: context.frontmostPID) {
+            container = attributeElement(app, kAXFocusedWindowAttribute)
+        }
+        guard var container else { return LiveKeyCheck.Target(focused: focused, defaultButton: nil) }
+        // A sheet takes the keys of its window.
+        if stringAttribute(container, kAXRoleAttribute) == kAXWindowRole, let sheet = openSheet(of: container) {
+            container = sheet
+        }
+        let defaultButton = attributeElement(container, kAXDefaultButtonAttribute).flatMap(buttonInfo)
+        var target = LiveKeyCheck.Target(focused: focused, defaultButton: defaultButton)
+        if LiveKeyCheck.needsContainerText(key: key, focused: focused, defaultButton: defaultButton) {
+            target.containerText = containerText(container)
+        }
+        return target
+    }
+
+    /// The focused element as the key check sees it, and its top-level element (window or sheet).
+    private static func readFocusedForKeys(_ element: AXUIElement) -> (info: UIElementInfo, topLevel: AXUIElement?)? {
+        AXUIElementSetMessagingTimeout(element, queryTimeout)
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                          kAXEnabledAttribute, kAXTopLevelUIElementAttribute] as CFArray
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
+              let list = values as? [AnyObject], list.count == 6 else { return nil }
+        let identity = Identity(role: list[0] as? String, title: list[2] as? String, description: list[3] as? String,
+                                enabled: boolValue(list[4]))
+        let info = UIElementInfo(id: 0, role: identity.role ?? "", subrole: list[1] as? String, label: identity.label ?? "",
+                                 frame: .zero, enabled: identity.enabled ?? true, focused: true)
+        return (info, axElement(list[5]))
+    }
+
+    /// A button's role, name and enabled state, for the default button.
+    private static func buttonInfo(_ element: AXUIElement) -> UIElementInfo? {
+        guard let identity = identity(of: element), let role = identity.role else { return nil }
+        return UIElementInfo(id: 0, role: role, label: identity.label ?? "", frame: .zero, enabled: identity.enabled ?? true)
+    }
+
+    /// The sheet open on `window`, if any (sheets usually come last among its children).
+    private static func openSheet(of window: AXUIElement) -> AXUIElement? {
+        AXUIElementSetMessagingTimeout(window, queryTimeout)
+        var array: CFArray?
+        guard AXUIElementCopyAttributeValues(window, kAXChildrenAttribute as CFString, 0, maxSheetSearchChildren,
+                                             &array) == .success,
+              let children = array as? [AnyObject] else { return nil }
+        for child in children.reversed() {
+            guard let element = axElement(child) else { continue }
+            if stringAttribute(element, kAXRoleAttribute) == kAXSheetRole { return element }
+        }
+        return nil
+    }
+
+    /// The title and first texts of a sheet or window (`ElementLayers.dialogText`), from a bounded
+    /// breadth-first walk that never enters a password field or a web page. Nil when it has none.
+    private static func containerText(_ container: AXUIElement) -> String? {
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute, kAXTitleAttribute,
+                          kAXChildrenAttribute] as CFArray
+        var title: String?
+        var texts: [String] = []
+        var queue = [container]
+        var head = 0
+        while head < queue.count, head < maxTextVisits, texts.count < maxTexts {
+            let element = queue[head]
+            head += 1
+            AXUIElementSetMessagingTimeout(element, queryTimeout)
+            var values: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
+                  let list = values as? [AnyObject], list.count == 5 else { continue }
+            let role = list[0] as? String
+            let subrole = list[1] as? String
+            if role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole || role == "AXWebArea" { continue }
+            if head == 1 {
+                title = list[3] as? String
+            } else if role == kAXStaticTextRole, let text = (list[2] as? String) ?? (list[3] as? String) {
+                texts.append(text)
+            }
+            let room = maxTextVisits - queue.count
+            if room > 0, let children = list[4] as? [AnyObject] {
+                queue.append(contentsOf: children.lazy.compactMap(axElement).prefix(room))
+            }
+        }
+        return ElementLayers.dialogText(title: title, texts: texts)
     }
 }
 

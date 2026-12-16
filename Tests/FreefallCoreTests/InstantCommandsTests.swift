@@ -53,6 +53,12 @@ final class InstantCommandsTests: XCTestCase {
             XCTAssertEqual(InstantCommands.actions(for: text, frontmostBundleID: bundle), expected, "\(text) in \(bundle ?? "nil")")
         }
         XCTAssertTrue(KnownApps.tabbedBundleIDs.isSuperset(of: KnownApps.browserBundleIDs))
+        // The one browser list, also used to load pages in the current tab (AppLauncher).
+        XCTAssertTrue(KnownApps.browserBundleIDs.isSuperset(of: [
+            "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "com.google.Chrome.canary",
+            "company.thebrowser.Browser", "com.brave.Browser", "com.microsoft.edgemac", "org.mozilla.firefox",
+            "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "app.zen-browser.zen", "org.chromium.Chromium",
+        ]))
     }
 
     func testPageScrollsAndAgain() {

@@ -28,6 +28,7 @@ public enum SystemPrompt {
 
     Targets: `#12` is element 12 from the latest <screen> list (preferred). `640,400` is a point in canvas pixels (same space as the screenshot and the @x,y positions in the list).
     Use only ids from the latest <screen>; never guess one. Elements marked (disabled) can't be used yet. If what you need isn't listed, `look screenshot`.
+    Elements marked (in sheet), (in dialog), (in popover) or (in menu) are on top and get clicks and keys; prefer them over a same-named control behind.
 
     Commands:
     click T                 left click. Variants: `click T double`, `click T right`, `click T cmd` (with modifiers)
