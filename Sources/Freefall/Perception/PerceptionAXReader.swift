@@ -318,8 +318,11 @@ private final class PerceptionAXTraversal {
         if let menuBar = state.menuBar {
             enqueue(menuBar, depth: 0, clip: screensUnion, rootBounds: screensUnion, context: .menuBar)
         }
-        if let layer = layerAroundFocus() {
-            enqueue(layer, depth: 0, clip: display, rootBounds: display, context: .window)
+        if let (layer, inPage) = layerAroundFocus() {
+            // A web dialog is seeded without the page around it, so clip it to the window at least: what
+            // lies outside it is scrolled out of the page, not visible. A sheet can be larger than its window.
+            let clip = inPage ? (state.windowFrame?.intersection(display) ?? display) : display
+            enqueue(layer, depth: 0, clip: clip.isNull ? display : clip, rootBounds: display, context: .window)
         }
         if let window = state.focusedWindow {
             enqueue(window, preread: state.focusedWindowNode, depth: 0, clip: display, rootBounds: display, context: .window)
@@ -331,8 +334,9 @@ private final class PerceptionAXTraversal {
 
     /// The sheet, popover or web dialog the focused element is in (at most `maxLayerAncestorHops`
     /// parents up, stopping at a window or web page), so it is read first even on a deep web page.
-    /// A dialog window is the focused window itself and needs no help.
-    private func layerAroundFocus() -> AXUIElement? {
+    /// A dialog window is the focused window itself and needs no help. `inPage` is true for a web
+    /// dialog (a group with an ARIA dialog subrole) rather than a sheet or popover.
+    private func layerAroundFocus() -> (element: AXUIElement, inPage: Bool)? {
         guard var current = state.focusedElement else { return nil }
         let attributes = PerceptionAX.ancestorAttributeNames as CFArray
         for _ in 0..<Self.maxLayerAncestorHops {
@@ -347,7 +351,7 @@ private final class PerceptionAXTraversal {
             let role = PerceptionAX.string(slot(.role), limit: 64) ?? ""
             if role == "AXWindow" || role == "AXApplication" || role == "AXWebArea" { return nil }
             let layer = ElementLayers.layer(role: role, subrole: PerceptionAX.string(slot(.subrole), limit: 64))
-            if let layer, layer != .menu { return current }
+            if let layer, layer != .menu { return (current, role != "AXSheet" && role != "AXPopover") }
             guard let parent = PerceptionAX.element(slot(.parent)) else { return nil }
             current = parent
         }
@@ -469,7 +473,8 @@ private final class PerceptionAXTraversal {
         // also gathers its texts, so its buttons can be judged by what it says.
         var layer = item.layer
         var dialogIndex = item.dialogIndex
-        if let ownLayer = ElementLayers.layer(role: role, subrole: node.subrole) {
+        let isFocusedWindow = role == "AXWindow" && (state.focusedWindow.map { CFEqual($0, item.element) } ?? false)
+        if let ownLayer = ElementLayers.layer(role: role, subrole: node.subrole, isFocusedWindow: isFocusedWindow) {
             layer = ownLayer
             if ownLayer != .menu {
                 dialogs.append(DialogTexts(title: ownLabel.isEmpty ? nil : ownLabel))

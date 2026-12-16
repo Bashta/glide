@@ -344,7 +344,10 @@ extension ActuationAX {
             return .coveredByApp(name)
         }
         guard let hitWindow = window(of: hit), let targetWindow = window(of: element) else { return .unknown }
-        if CFEqual(hitWindow, targetWindow) { return isBehindSheet(target: element, hit: hit) ? .coveredBySheet : .clear }
+        if CFEqual(hitWindow, targetWindow) {
+            // The target itself under the point (the usual click) can't be behind anything.
+            return !CFEqual(hit, element) && isBehindSheet(target: element, hit: hit) ? .coveredBySheet : .clear
+        }
         AXUIElementSetMessagingTimeout(hitWindow, queryTimeout)
         var titleRef: CFTypeRef?
         AXUIElementCopyAttributeValue(hitWindow, kAXTitleAttribute as CFString, &titleRef)
@@ -400,6 +403,19 @@ extension ActuationAX {
     /// Elements visited, and texts kept, while reading a sheet's or window's text.
     private static let maxTextVisits = 60
     private static let maxTexts = 40
+    /// Total time the key check may spend reading. Each read is capped by `queryTimeout`, but the
+    /// sheet search and the text walk make up to 80 of them; past this the check stops reading and
+    /// judges what it has (an app that slow gets no question from here, the risk gate's check stands).
+    private static let keyTargetBudget: UInt64 = 400_000_000
+
+    /// A deadline for the key check's reads.
+    private struct ReadBudget {
+        let deadline: UInt64
+
+        init(nanoseconds: UInt64) { deadline = DispatchTime.now().uptimeNanoseconds + nanoseconds }
+
+        var isSpent: Bool { DispatchTime.now().uptimeNanoseconds >= deadline }
+    }
 
     /// The focused element and the default button of the sheet or window the keys go to, read live
     /// off the main thread with the short query timeout. The container's text is read only when it
@@ -413,6 +429,7 @@ extension ActuationAX {
     }
 
     private static func readKeyTarget(_ context: FocusContext, key: String) -> LiveKeyCheck.Target? {
+        let budget = ReadBudget(nanoseconds: keyTargetBudget)
         var focused: UIElementInfo?
         var container: AXUIElement?
         switch lookUpFocus(context, timeout: queryTimeout) {
@@ -425,18 +442,26 @@ extension ActuationAX {
         case .ownProcess, .timedOut, .failed:
             return nil
         }
-        if container == nil, let app = focusedApplication(frontmostPID: context.frontmostPID) {
+        // Space, or Return in a text area, presses at most the focused element: when that is not a
+        // button that could accept a warning, nothing more can change the answer (typing a note line
+        // by line, or Space to scroll, costs two reads).
+        let wantsDefault = LiveKeyCheck.defaultButtonCounts(key: key, focused: focused)
+        guard wantsDefault || LiveKeyCheck.needsContainerText(key: key, focused: focused, defaultButton: nil) else {
+            return LiveKeyCheck.Target(focused: focused, defaultButton: nil)
+        }
+        if container == nil, !budget.isSpent, let app = focusedApplication(frontmostPID: context.frontmostPID) {
             container = attributeElement(app, kAXFocusedWindowAttribute)
         }
-        guard var container else { return LiveKeyCheck.Target(focused: focused, defaultButton: nil) }
+        guard var container, !budget.isSpent else { return LiveKeyCheck.Target(focused: focused, defaultButton: nil) }
         // A sheet takes the keys of its window.
-        if stringAttribute(container, kAXRoleAttribute) == kAXWindowRole, let sheet = openSheet(of: container) {
+        if stringAttribute(container, kAXRoleAttribute) == kAXWindowRole, let sheet = openSheet(of: container, budget: budget) {
             container = sheet
         }
-        let defaultButton = attributeElement(container, kAXDefaultButtonAttribute).flatMap(buttonInfo)
+        guard !budget.isSpent else { return LiveKeyCheck.Target(focused: focused, defaultButton: nil) }
+        let defaultButton = wantsDefault ? attributeElement(container, kAXDefaultButtonAttribute).flatMap(buttonInfo) : nil
         var target = LiveKeyCheck.Target(focused: focused, defaultButton: defaultButton)
-        if LiveKeyCheck.needsContainerText(key: key, focused: focused, defaultButton: defaultButton) {
-            target.containerText = containerText(container)
+        if !budget.isSpent, LiveKeyCheck.needsContainerText(key: key, focused: focused, defaultButton: defaultButton) {
+            target.containerText = containerText(container, budget: budget)
         }
         return target
     }
@@ -463,13 +488,14 @@ extension ActuationAX {
     }
 
     /// The sheet open on `window`, if any (sheets usually come last among its children).
-    private static func openSheet(of window: AXUIElement) -> AXUIElement? {
+    private static func openSheet(of window: AXUIElement, budget: ReadBudget) -> AXUIElement? {
         AXUIElementSetMessagingTimeout(window, queryTimeout)
         var array: CFArray?
         guard AXUIElementCopyAttributeValues(window, kAXChildrenAttribute as CFString, 0, maxSheetSearchChildren,
                                              &array) == .success,
               let children = array as? [AnyObject] else { return nil }
         for child in children.reversed() {
+            guard !budget.isSpent else { return nil }
             guard let element = axElement(child) else { continue }
             if stringAttribute(element, kAXRoleAttribute) == kAXSheetRole { return element }
         }
@@ -478,14 +504,14 @@ extension ActuationAX {
 
     /// The title and first texts of a sheet or window (`ElementLayers.dialogText`), from a bounded
     /// breadth-first walk that never enters a password field or a web page. Nil when it has none.
-    private static func containerText(_ container: AXUIElement) -> String? {
+    private static func containerText(_ container: AXUIElement, budget: ReadBudget) -> String? {
         let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute, kAXTitleAttribute,
                           kAXChildrenAttribute] as CFArray
         var title: String?
         var texts: [String] = []
         var queue = [container]
         var head = 0
-        while head < queue.count, head < maxTextVisits, texts.count < maxTexts {
+        while head < queue.count, head < maxTextVisits, texts.count < maxTexts, !budget.isSpent {
             let element = queue[head]
             head += 1
             AXUIElementSetMessagingTimeout(element, queryTimeout)

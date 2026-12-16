@@ -321,6 +321,26 @@ extension ElementCheck {
         let shown = name.isEmpty ? "#\(id)" : "#\(id) “\(name.truncatedForDisplay(30))”"
         return "\(shown) is disabled (greyed out), so it would do nothing; do what enables it first (fill in a required field, select something) or look again"
     }
+
+    /// How long a control that reads disabled gets to turn enabled before the refusal. A button that a
+    /// field typed into a moment ago enables (web forms validate on input) can lag a frame or two behind.
+    /// Only the disabled path pays it; an enabled control is acted on at once.
+    public static let enabledWait: Duration = .milliseconds(300)
+    public static let enabledPoll: Duration = .milliseconds(30)
+
+    /// Runs `attempt` until it returns a value (the control is usable) or `timeout` passes; nil when the
+    /// control still read disabled at the end. `attempt` returns nil for "disabled", and is always tried
+    /// at least once. A cancelled task stops polling at once.
+    public static func untilEnabled<T>(timeout: Duration = enabledWait, poll: Duration = enabledPoll,
+                                       _ attempt: () async throws -> T?) async throws -> T? {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while true {
+            if let value = try await attempt() { return value }
+            guard clock.now < deadline, !Task.isCancelled else { return nil }
+            try await Task.sleep(for: max(.zero, min(poll, deadline - clock.now)))
+        }
+    }
 }
 
 /// The executor's check right before Return or Space, against the live keyboard focus and the default
@@ -366,6 +386,13 @@ public enum LiveKeyCheck {
         combo.modifiers.isEmpty && ["return", "keypadenter", "space"].contains(combo.key)
     }
 
+    /// Whether `key` could press the window's or sheet's default button: Return and keypad Enter do,
+    /// unless focus is in a text area (they type a newline there); Space never does. When false (and
+    /// `needsContainerText` is false too) the executor skips reading the default button and the sheet.
+    public static func defaultButtonCounts(key: String, focused: UIElementInfo?) -> Bool {
+        key != "space" && focused?.role != "AXTextArea"
+    }
+
     /// The buttons `key` would press: the focused one, and for Return the default button too.
     private static func candidates(key: String, focused: UIElementInfo?,
                                    defaultButton: UIElementInfo?) -> [(element: UIElementInfo, isDefault: Bool)] {
@@ -373,7 +400,7 @@ public enum LiveKeyCheck {
         if let focused, RiskGate.committingRoles.contains(focused.role), !focused.isTextInput {
             result.append((focused, false))
         }
-        if key != "space", focused?.role != "AXTextArea", let defaultButton, defaultButton.enabled {
+        if defaultButtonCounts(key: key, focused: focused), let defaultButton, defaultButton.enabled {
             result.append((defaultButton, true))
         }
         return result

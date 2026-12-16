@@ -227,6 +227,11 @@ final class ActionExecutor: ActionExecuting {
         case declined(String)
     }
 
+    /// `verify` found a button or field disabled; `resolveEnabled` gives it a moment before refusing.
+    private struct DisabledTarget: Error {
+        let message: String
+    }
+
     /// Where an action lands on screen.
     private struct ResolvedTarget {
         var point: CGPoint
@@ -283,7 +288,7 @@ final class ActionExecutor: ActionExecuting {
         case let .click(target, button, count, modifiers):
             let mods = modifiers.isEmpty ? "" : " with " + KeyCombo(modifiers: modifiers, key: "").displayName
             announce(action, "\(Self.clickVerb(button: button, count: count)) \(phrase(for: target))\(mods)")
-            try await click(resolve(target, requireEnabled: true), button: button, count: count, modifiers: modifiers)
+            try await click(resolveEnabled(target), button: button, count: count, modifiers: modifiers)
 
         case .move(let target):
             announce(action, "Move to \(phrase(for: target))")
@@ -442,7 +447,7 @@ final class ActionExecutor: ActionExecuting {
         announce(action, knownSecure
                  ? "Fill password field \(phrase(for: target))"
                  : "Set \(phrase(for: target)) to “\(Self.firstPart(of: text).truncatedForDisplay(32))”")
-        let resolved = try resolve(target, requireEnabled: true)
+        let resolved = try await resolveEnabled(target)
         if knownSecure {
             let field = ActuationAX.FocusedField(element: resolved.element?.axElement, role: nil, security: .secure)
             try await checkPasswordField(field, generation: gen)
@@ -696,13 +701,14 @@ final class ActionExecutor: ActionExecuting {
                 announce(action, Self.typeDescription(part, into: field))
                 try await checkPasswordField(field, generation: gen)
             }
-            // The part ends with its Return: check what it would press first. (A paste inserts newlines
-            // as text and presses nothing.)
+            await prepareKeyboard()
+            try Task.checkCancellation()
+            // The part ends with its Return: check what it would press first, once the keyboard is back
+            // with the app (a password question just asked leaves the focus in Freefall's panel, which
+            // reads as unknown). A paste inserts newlines as text and presses nothing.
             if !pastes, part.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
                 try await checkLiveKeyTarget("return", generation: gen)
             }
-            await prepareKeyboard()
-            try Task.checkCancellation()
             await input.type(part)
         }
         await settle(Self.typeSettle)
@@ -797,8 +803,27 @@ final class ActionExecutor: ActionExecuting {
 
     // MARK: - Targets
 
-    /// Where `target` is now. With `requireEnabled` (clicks and `set`), a button or field whose live
-    /// state says it is disabled is refused: acting on it would do nothing.
+    /// Where `target` is now, for a click or `set`: a button or field whose live state says it is
+    /// disabled is refused (acting on it would do nothing), after up to `ElementCheck.enabledWait` for
+    /// it to turn enabled (a Next button that the text just typed enables can lag behind). An enabled
+    /// or unreadable control costs nothing extra.
+    private func resolveEnabled(_ target: Target) async throws -> ResolvedTarget {
+        var refusal: String?
+        let resolved = try await ElementCheck.untilEnabled { () -> ResolvedTarget? in
+            do {
+                return try resolve(target, requireEnabled: true)
+            } catch let disabled as DisabledTarget {
+                refusal = disabled.message
+                return nil
+            }
+        }
+        try Task.checkCancellation()
+        guard let resolved else { throw ExecutorError.failed(refusal ?? "the target is disabled; look again") }
+        return resolved
+    }
+
+    /// Where `target` is now. With `requireEnabled`, a button or field whose live state says it is
+    /// disabled throws `DisabledTarget`.
     private func resolve(_ target: Target, requireEnabled: Bool = false) throws -> ResolvedTarget {
         switch target {
         case .element(let id):
@@ -829,7 +854,7 @@ final class ActionExecutor: ActionExecuting {
             if requireEnabled,
                let refusal = ElementCheck.disabledRefusal(role: live.role ?? element.info.role, enabled: live.enabled,
                                                           id: id, label: live.label ?? element.info.label) {
-                throw ExecutorError.failed(refusal)
+                throw DisabledTarget(message: refusal)
             }
             if let role = live.role, !role.isEmpty, !element.info.role.isEmpty, role != element.info.role {
                 throw ExecutorError.failed("#\(id) changed since you looked (it is now a different kind of element); look again")

@@ -20,6 +20,17 @@ final class ElementLayersTests: XCTestCase {
         XCTAssertNil(ElementLayers.layer(role: "AXMenuBar", subrole: nil))
     }
 
+    func testOnlyTheFocusedDialogWindowIsALayer() {
+        XCTAssertEqual(ElementLayers.layer(role: "AXWindow", subrole: "AXDialog", isFocusedWindow: true), .dialog,
+                       "an alert window is key")
+        XCTAssertNil(ElementLayers.layer(role: "AXWindow", subrole: "AXDialog", isFocusedWindow: false),
+                     "a Settings panel beside the window in use is not on top of it")
+        XCTAssertEqual(ElementLayers.layer(role: "AXSheet", subrole: nil, isFocusedWindow: false), .sheet)
+        XCTAssertEqual(ElementLayers.layer(role: "AXGroup", subrole: "AXApplicationDialog", isFocusedWindow: false), .dialog,
+                       "a web dialog is inside the page")
+        XCTAssertEqual(ElementLayers.layer(role: "AXPopover", subrole: nil, isFocusedWindow: false), .popover)
+    }
+
     // MARK: Dialog text
 
     func testDialogTextJoinsTitleAndTexts() {

@@ -283,7 +283,54 @@ final class RiskGateTests: XCTestCase {
         XCTAssertTrue(warning.isCovered(byConfirm: warning.text))
     }
 
+    func testLiveKeyCheckSkipsTheDefaultButtonWhenTheKeyCantPressIt() {
+        // The executor stops reading after the focused element when neither holds: Space to scroll, or a
+        // note typed line by line into a text area, costs no sheet search or default-button read.
+        XCTAssertTrue(LiveKeyCheck.defaultButtonCounts(key: "return", focused: live("AXTextField", "Name")))
+        XCTAssertTrue(LiveKeyCheck.defaultButtonCounts(key: "keypadenter", focused: nil))
+        XCTAssertFalse(LiveKeyCheck.defaultButtonCounts(key: "return", focused: live("AXTextArea", "Notes")))
+        XCTAssertFalse(LiveKeyCheck.defaultButtonCounts(key: "space", focused: live("AXButton", "Cancel")))
+        XCTAssertFalse(LiveKeyCheck.needsContainerText(key: "space", focused: live("AXScrollArea", ""), defaultButton: nil))
+        XCTAssertFalse(LiveKeyCheck.needsContainerText(key: "return", focused: live("AXTextArea", "Notes"), defaultButton: nil))
+        XCTAssertTrue(LiveKeyCheck.needsContainerText(key: "space", focused: live("AXButton", "OK"), defaultButton: nil),
+                      "a focused OK still needs its sheet's text")
+    }
+
     // MARK: Disabled controls
+
+    func testAnEnabledControlIsUsedAtOnce() async throws {
+        var attempts = 0
+        let value = try await ElementCheck.untilEnabled(timeout: .seconds(5), poll: .seconds(5)) { () -> Int? in
+            attempts += 1
+            return 7
+        }
+        XCTAssertEqual(value, 7)
+        XCTAssertEqual(attempts, 1, "no wait when the first read says enabled")
+    }
+
+    func testAControlThatTurnsEnabledSoonIsUsed() async throws {
+        var attempts = 0
+        let started = ContinuousClock.now
+        let value = try await ElementCheck.untilEnabled(timeout: .seconds(2), poll: .milliseconds(5)) { () -> Int? in
+            attempts += 1
+            return attempts < 3 ? nil : attempts
+        }
+        XCTAssertEqual(value, 3, "the Next button a typed field enables a frame later is clicked, not refused")
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(1))
+    }
+
+    func testAControlThatStaysDisabledIsRefusedWithinTheCap() async throws {
+        var attempts = 0
+        let started = ContinuousClock.now
+        let value = try await ElementCheck.untilEnabled(timeout: .milliseconds(60), poll: .milliseconds(10)) { () -> Int? in
+            attempts += 1
+            return nil
+        }
+        XCTAssertNil(value)
+        XCTAssertGreaterThan(attempts, 1)
+        XCTAssertLessThan(ContinuousClock.now - started, .milliseconds(500), "the wait is capped")
+        XCTAssertLessThanOrEqual(ElementCheck.enabledWait, .milliseconds(300))
+    }
 
     func testDisabledButtonsAndFieldsAreRefused() {
         let refusal = ElementCheck.disabledRefusal(role: "AXButton", enabled: false, id: 4, label: "Save")

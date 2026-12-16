@@ -28,6 +28,16 @@ public enum ElementLayers {
         }
     }
 
+    /// The layer of an element met while walking the tree. A dialog *window* counts only while it is the
+    /// focused window (an alert, which is always key): an unfocused one, such as a Settings or progress
+    /// panel beside the window being used, is not on top of it and gets no keys, so it must not be listed
+    /// first or tagged as on top.
+    public static func layer(role: String, subrole: String?, isFocusedWindow: Bool) -> ElementLayer? {
+        let layer = layer(role: role, subrole: subrole)
+        if layer == .dialog, role == "AXWindow", !isFocusedWindow { return nil }
+        return layer
+    }
+
     /// Longest dialog text attached to an element (enough for "Delete 3 items? This cannot be undone.").
     public static let dialogTextLimit = 200
 
