@@ -586,10 +586,10 @@ public final class AgentController: ActionExecutorDelegate {
             if settled.reads > 1 {
                 observation = settled.observation
                 readStarted = settled.lastReadStarted
-                let wantsShot = Self.screenshotUpFront(policy: current.screenshotPolicy, modelAsked: wantScreenshot)
-                    || (observation.screenRecordingAvailable
-                        && Self.needsScreenshot(policy: current.screenshotPolicy, modelAsked: false, observation: observation,
-                                                sparseThreshold: current.sparseElementThreshold))
+                // Without Screen Recording one more pass would only read the same tree again.
+                let wantsShot = observation.screenRecordingAvailable
+                    && Self.needsScreenshot(policy: current.screenshotPolicy, modelAsked: wantScreenshot,
+                                            observation: observation, sparseThreshold: current.sparseElementThreshold)
                 if wantsShot {
                     // The looks again skip the screenshot; the screen that goes out gets one under the same policy.
                     readStarted = clock.now

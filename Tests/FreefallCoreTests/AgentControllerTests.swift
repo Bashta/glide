@@ -275,6 +275,7 @@ final class AgentControllerTests: XCTestCase {
     // MARK: Settling after a batch
 
     func testASlowScreenIsLookedAtAgainInsteadOfCalledUnchanged() async {
+        controller.settleCap = .milliseconds(1000) // The screen changes; room so a slow machine still sees it before the cap.
         // The first look after the click still shows the old screen; the next one shows the change.
         perception.windowTitleForCall = { $0 >= 3 ? "Sheet" : "Compose" }
         await startTask()
@@ -295,6 +296,7 @@ final class AgentControllerTests: XCTestCase {
     }
 
     func testTheReportedTurnCarriesTheSettleTime() async {
+        controller.settleCap = .milliseconds(1000) // The screen changes; room so a slow machine still sees it before the cap.
         perception.windowTitleForCall = { $0 >= 3 ? "Sheet" : "Compose" }
         await startTask()
         session.reply("click #3\n")
@@ -334,6 +336,7 @@ final class AgentControllerTests: XCTestCase {
     }
 
     func testLookingAgainKeepsTheScreenshotPolicy() async {
+        controller.settleCap = .milliseconds(1000) // The screen changes; room so a slow machine still sees it before the cap.
         perception.elementCount = 3 // Sparse: `.auto` attaches a screenshot.
         perception.windowTitleForCall = { $0 >= 5 ? "Sheet" : "Game" }
         await startTask()
@@ -344,6 +347,18 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertEqual(perception.calls, [false, true, false, true, false, false, false, true])
         XCTAssertNotNil(session.sent[1].image)
         XCTAssertTrue(session.sentTexts[1].contains("Sheet"))
+    }
+
+    func testWithoutScreenRecordingTheSettledScreenIsNotReadAgain() async {
+        settings.screenshotPolicy = .always
+        perception.screenRecordingAvailable = false
+        controller.settleCap = .milliseconds(1000) // The screen changes; room so a slow machine still sees it before the cap.
+        perception.windowTitleForCall = { $0 >= 3 ? "Sheet" : "Compose" }
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].contains("Sheet"))
+        XCTAssertEqual(perception.calls, [true, true, false, false], "no extra pass for a screenshot that can't be taken")
     }
 
     func testASteerWhileLookingAgainDropsTheOldContinuation() async {
