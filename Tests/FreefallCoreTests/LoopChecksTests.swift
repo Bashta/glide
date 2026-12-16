@@ -28,9 +28,24 @@ final class LoopChecksTests: XCTestCase {
         drop.drop(.say("Sent!"))
         drop.start(.declined, dropping: []) // the first reason is kept
         let note = drop.takeNote()
-        XCTAssertEqual(note, "skipped 3 later command(s) because “Click #1” failed (Type “x”; Press return; Sent!); the task is not finished")
+        XCTAssertEqual(note, "skipped 3 later command(s) because “Click #1” failed; the task is not finished. Skipped: Type “x”; Press return; Sent!")
         XCTAssertFalse(drop.isDropping, "reading the note ends the dropping")
         XCTAssertNil(drop.takeNote())
+    }
+
+    func testTheNoteKeepsWhatMattersWithinTheFeedbackLimit() {
+        var drop = BatchDrop()
+        let long = String(repeating: "word ", count: 30)
+        drop.start(.failed("Click #12"), dropping: (1...6).map { _ in Action.type(long) })
+        let note = drop.takeNote() ?? ""
+        let shown = ObservationFormatter.format(screen(), feedback: [note])
+        XCTAssertTrue(shown.contains("the task is not finished"), "the screen block cuts lines at 200 characters")
+    }
+
+    func testGateQuestionsAreNotListedAsSkippedCommands() {
+        var drop = BatchDrop()
+        drop.start(.failed("Click #1"), dropping: [.confirm("Click “Send” in Mail?"), click(9)])
+        XCTAssertEqual(drop.takeNote(), "skipped 1 later command(s) because “Click #1” failed; the task is not finished. Skipped: Click #9")
     }
 
     func testDeclineNoteAndLongLists() {
@@ -111,6 +126,18 @@ final class LoopChecksTests: XCTestCase {
         XCTAssertNil(refusal(opened: "~/a.pdf", front: "Preview"))
         XCTAssertNil(refusal(opened: "github.com", front: "Safari"))
         XCTAssertNil(refusal(opened: "/Applications", front: "Finder"))
+    }
+
+    func testALocalizedAppNameMatchesByBundleID() {
+        func refusal(opened: String, front: String, bundleID: String?) -> String? {
+            var after = screen(app: front)
+            after.bundleID = bundleID
+            return DoneCheck.refusal(lastUIAction: .open(opened), before: nil, after: after, openedApp: opened, sparseThreshold: 12)
+        }
+        XCTAssertNil(refusal(opened: "Calculator", front: "Rechner", bundleID: "com.apple.calculator"))
+        XCTAssertNil(refusal(opened: "Notes", front: "Notizen", bundleID: "com.apple.Notes"))
+        XCTAssertNotNil(refusal(opened: "Notes", front: "Safari", bundleID: "com.apple.Safari"))
+        XCTAssertNotNil(refusal(opened: "Notes", front: "Rechner", bundleID: nil))
     }
 
     func testOnlyCommitsAndAppOpensNeedACheck() {

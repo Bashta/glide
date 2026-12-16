@@ -491,7 +491,7 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertNotEqual(controller.phase, .idle, "the done of a failed turn doesn't count")
         let message = session.sentTexts[1]
         XCTAssertTrue(message.contains("#1 is covered by Dialog"), message)
-        XCTAssertTrue(message.contains("skipped 2 later command(s) because “Click #1” failed (Type “x”; Press return)"), message)
+        XCTAssertTrue(message.contains("skipped 2 later command(s) because “Click #1” failed; the task is not finished. Skipped: Type “x”; Press return"), message)
         XCTAssertTrue(message.contains("your done was not accepted"), message)
 
         session.reply("click #2\ndone")

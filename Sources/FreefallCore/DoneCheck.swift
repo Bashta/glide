@@ -25,7 +25,8 @@ public enum DoneCheck {
     ///   - sparseThreshold: Screens with fewer elements than this (menu bar excluded) are never called unchanged.
     public static func refusal(lastUIAction: Action?, before: Int?, after: ScreenObservation, openedApp: String?,
                                sparseThreshold: Int) -> String? {
-        if let openedApp, isAppName(openedApp), !after.appName.isEmpty, !sameApp(openedApp, front: after.appName) {
+        if let openedApp, isAppName(openedApp), !after.appName.isEmpty,
+           !sameApp(openedApp, front: after.appName, bundleID: after.bundleID) {
             return "“\(openedApp)” is not in front (\(after.appName) is)"
         }
         guard let action = lastUIAction, isCommitting(action), let before, !after.truncated,
@@ -56,11 +57,16 @@ public enum DoneCheck {
 
     /// Lenient app-name match: case-insensitive, ".app" ignored, either name inside the other ("Chrome"
     /// is "Google Chrome"). Finder in front also counts: opening a folder or a file's app often leaves it there.
-    static func sameApp(_ opened: String, front: String) -> Bool {
+    /// On a Mac set to another language the front app's name is localized ("Rechner" for `open "Calculator"`,
+    /// and the prompt keeps commands in English), so the last part of its bundle id counts too.
+    static func sameApp(_ opened: String, front: String, bundleID: String? = nil) -> Bool {
         let a = normalized(opened)
         let b = normalized(front)
         guard !a.isEmpty, !b.isEmpty else { return true }
-        return a.contains(b) || b.contains(a) || b == "finder"
+        if a.contains(b) || b.contains(a) || b == "finder" { return true }
+        let compact = a.filter { !$0.isWhitespace }
+        guard compact.count >= 3, let last = bundleID?.split(separator: ".").last?.lowercased() else { return false }
+        return last.contains(compact)
     }
 
     private static func normalized(_ name: String) -> String {

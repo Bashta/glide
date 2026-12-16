@@ -36,13 +36,16 @@ public struct BatchDrop: Sendable {
         for action in queued { drop(action) }
     }
 
-    /// Records a command that was dropped instead of queued. Control commands (`look`, `done`) don't count.
+    /// Records a command that was dropped instead of queued. Control commands (`look`, `done`) don't count,
+    /// and neither do questions: the risk gate adds its own, which the model never wrote.
     public mutating func drop(_ action: Action) {
         guard !action.isControl else { return }
+        if case .confirm = action { return }
         dropped.append(action.shortDescription)
     }
 
-    /// The feedback line about what was dropped (nil when nothing was), and stops dropping.
+    /// The feedback line about what was dropped (nil when nothing was), and stops dropping. What matters
+    /// comes first: the screen block cuts each feedback line at 200 characters.
     public mutating func takeNote() -> String? {
         defer { self = BatchDrop() }
         guard let reason, !dropped.isEmpty else { return nil }
@@ -52,7 +55,7 @@ public struct BatchDrop: Sendable {
         case let .failed(what):
             var listed = dropped.prefix(Self.listedCommands).joined(separator: "; ")
             if dropped.count > Self.listedCommands { listed += "; …" }
-            return "skipped \(dropped.count) later command(s) because “\(what)” failed (\(listed)); the task is not finished"
+            return "skipped \(dropped.count) later command(s) because “\(what)” failed; the task is not finished. Skipped: \(listed)"
         }
     }
 }
