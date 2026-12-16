@@ -2,486 +2,1167 @@ import AppKit
 import SwiftUI
 import FreefallCore
 
-/// The command panel's content: a compact input row plus, only when there is something to
-/// show, hints, the live transcript, the conversation, activity and confirmation.
+/// The command bar: a 220 pt resting capsule that grows to a 520 pt bar with rows (status, field) and,
+/// only when there is something to show, a sheet below (a reply, the conversation, a confirmation, an error).
+///
+/// Every row shares one grid: a 16 pt glyph column at x 14, then the text column at x 40.
 struct CommandPanelView: View {
-    static let width: CGFloat = 640
-    static let rowHeight: CGFloat = 60
-    static let cornerRadius: CGFloat = 18
+    static let restingSize = CGSize(width: CommandBarSurface.restingWidth, height: 36)
+    static let restingRadius: CGFloat = 18
+    static let expandedWidth = CommandBarSurface.expandedWidth
+    static let rowHeight: CGFloat = 44
+    static let steeringTopRowHeight: CGFloat = 40
+    static let expandedRadius: CGFloat = 22
+
+    static let leadingPadding: CGFloat = 14
+    static let glyphWidth: CGFloat = 16
+    static let glyphGap: CGFloat = 10
+    static let textColumnX: CGFloat = leadingPadding + glyphWidth + glyphGap
+    static let controlTrailing: CGFloat = 8
+    static let sheetTextTrailing: CGFloat = 18
+    static let buttonRowTrailing: CGFloat = 12
+    static let controlGap: CGFloat = 8
+    static let sheetBottom: CGFloat = 14
+    static let conversationBottom: CGFloat = 16
+    static let sheetSpacing: CGFloat = 12
+    static let replyMaxHeight: CGFloat = 220
+    static let historyMaxHeight: CGFloat = 320
+    static let maxHeightFraction: CGFloat = 0.6
+
+    static func radius(for surface: CommandBarSurface) -> CGFloat {
+        surface == .resting ? restingRadius : expandedRadius
+    }
+
+    static func minimumHeight(for surface: CommandBarSurface) -> CGFloat {
+        surface == .resting ? restingSize.height : rowHeight
+    }
 
     @ObservedObject var model: CommandPanelModel
     let meter: CommandPanelVoiceMeter
+    let pointer: CommandBarPointer
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let surface = model.surface
+        let radius = Self.radius(for: surface)
         VStack(spacing: 0) {
-            CommandPanelInputRow(model: model, meter: meter)
-                .frame(height: Self.rowHeight)
-            if model.hasDetails {
-                CommandPanelDetails(model: model)
-                    .transition(.opacity)
+            CommandBarRows(model: model, meter: meter)
+            if model.sheetIsVisible {
+                CommandBarSheet(model: model, meter: meter)
+                    .transition(.opacity.animation(reduceMotion ? .linear(duration: 0.1) : .easeOut(duration: 0.16)))
             }
         }
-        .frame(width: Self.width)
-        .background(
-            ZStack {
-                CommandPanelBackground(cornerRadius: Self.cornerRadius)
-                LinearGradient(colors: [Color(white: 0.11).opacity(0.82), Color(white: 0.06).opacity(0.88)],
-                               startPoint: .top, endPoint: .bottom)
-            }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
+        .frame(width: model.width)
+        .background(CommandBarMaterial(radius: radius))
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(colors: [Color.white.opacity(0.22), Color.white.opacity(0.08)],
-                                   startPoint: .top, endPoint: .bottom),
-                    lineWidth: 1)
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(Color.commandBarHairline, lineWidth: 0.5)
         )
         .fixedSize(horizontal: false, vertical: true)
         // The window follows this height (a preference key never reached the window here).
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
             model.onContentHeightChange(height)
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.hasDetails)
+        .scaleEffect(model.presentScale, anchor: model.anchor.unitPoint)
+        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.9), value: surface)
         // minHeight 0: until the window has grown, overflow goes below instead of the content
         // being centered and cut off at the top.
-        .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
-        .environment(\.colorScheme, .dark)
+        .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: model.anchor.alignment)
+        .coordinateSpace(name: CommandBarPointer.space)
+        .environmentObject(pointer)
+        .environment(\.commandBarDebugBackdrop, model.debugBackdrop)
+        .environment(\.commandBarAnimates, model.isOnScreen)
     }
 }
 
-// MARK: - Input row
+// MARK: - Rows
 
-private struct CommandPanelInputRow: View {
+/// The top row (resting, listening, transcribing or a status headline) and the field row. They sit in
+/// two fixed slots, so the text field keeps its identity (and focus) as the top row comes and goes.
+private struct CommandBarRows: View {
+    @ObservedObject var model: CommandPanelModel
+    let meter: CommandPanelVoiceMeter
+
+    private enum TopRow { case resting, listening, transcribing, status }
+
+    private struct FieldRow {
+        var glyph: CommandBarGlyphKind
+        var placeholder: String
+        var isFirst: Bool
+        var showsModelMenu: Bool
+    }
+
+    private var topRow: TopRow? {
+        switch model.surface {
+        case .resting: return .resting
+        case .listening: return .listening
+        case .transcribing: return .transcribing
+        case .working, .steering, .confirming, .finished: return .status
+        case .error: return model.panelIsKey ? nil : .status
+        case .typing, .conversation: return nil
+        }
+    }
+
+    private var fieldRow: FieldRow? {
+        let idle = !model.phase.isBusy
+        switch model.surface {
+        case .typing, .conversation:
+            return FieldRow(glyph: .ember, placeholder: "What should I do?", isFirst: true, showsModelMenu: idle)
+        case .error where model.panelIsKey:
+            return FieldRow(glyph: .error, placeholder: "What should I do?", isFirst: true, showsModelMenu: false)
+        case .steering:
+            return FieldRow(glyph: .none, placeholder: "Add to the task…", isFirst: false, showsModelMenu: false)
+        default:
+            return nil
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let topRow {
+                switch topRow {
+                case .resting: CommandBarRestingRow(model: model)
+                case .listening: CommandBarListeningRow(model: model, meter: meter)
+                case .transcribing: CommandBarTranscribingRow(model: model)
+                case .status: CommandBarStatusRow(model: model)
+                }
+            }
+            if let fieldRow {
+                CommandBarFieldRow(model: model, meter: meter, glyph: fieldRow.glyph, placeholder: fieldRow.placeholder,
+                                   isFirst: fieldRow.isFirst, showsModelMenu: fieldRow.showsModelMenu)
+            }
+        }
+    }
+}
+
+/// One row on the shared grid: glyph column (which turns into the minimize X on hover), text column,
+/// trailing controls. Empty areas drag the bar; a click without a drag focuses the field.
+private struct CommandBarRow<TextColumn: View, Trailing: View>: View {
+    @ObservedObject var model: CommandPanelModel
+    var height: CGFloat = CommandPanelView.rowHeight
+    var glyph: CommandBarGlyphKind
+    /// The first row hosts the minimize X while hovered (never on the confirmation).
+    var allowsMinimize: Bool
+    var trailingPadding: CGFloat = CommandPanelView.controlTrailing
+    @ViewBuilder var text: () -> TextColumn
+    @ViewBuilder var trailing: () -> Trailing
+
+    var body: some View {
+        let showsX = allowsMinimize && model.isHovered && model.surface != .confirming
+        HStack(spacing: 0) {
+            ZStack {
+                CommandBarGlyph(kind: glyph)
+                    .opacity(showsX ? 0 : 1)
+                    .allowsHitTesting(false)
+                if showsX {
+                    CommandBarMinimizeButton(hotKeyName: model.hotKeyName) { model.onMinimize() }
+                        .transition(.opacity)
+                }
+            }
+            .frame(width: CommandPanelView.glyphWidth, height: height)
+            .animation(.easeOut(duration: 0.12), value: showsX)
+            .padding(.leading, CommandPanelView.leadingPadding)
+            .padding(.trailing, CommandPanelView.glyphGap)
+            text()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            trailing()
+                .padding(.leading, CommandPanelView.controlGap)
+        }
+        .padding(.trailing, trailingPadding)
+        .frame(height: height)
+        .background(CommandPanelDragArea(onClick: { model.onRowClicked() }, onDragStarted: { model.onDragStarted() },
+                                         onDragEnded: { model.onDragEnded() }))
+    }
+}
+
+private struct CommandBarRestingRow: View {
+    @ObservedObject var model: CommandPanelModel
+
+    var body: some View {
+        CommandBarRow(model: model, height: CommandPanelView.restingSize.height,
+                      glyph: model.setupHint != nil ? .ring : .ember, allowsMinimize: true, trailingPadding: 6) {
+            Text("Ask Freefall")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .allowsHitTesting(false)
+        } trailing: {
+            CommandBarMicButton(isListening: false, diameter: 24, meter: nil) { model.onToggleVoice() }
+        }
+        .help(model.hotKeyName.isEmpty ? "Ask Freefall" : "Ask Freefall (\(model.hotKeyName))")
+    }
+}
+
+private struct CommandBarListeningRow: View {
     @ObservedObject var model: CommandPanelModel
     let meter: CommandPanelVoiceMeter
 
     var body: some View {
-        HStack(spacing: 10) {
-            CommandPanelStatusGlyph(phase: model.phase)
-                .frame(width: 30, height: 30)
-                .background(Circle().fill(glyphBackground))
-            CommandPanelTextField(
-                text: $model.input,
-                placeholder: "Tell Freefall what to do…",
-                onReturn: { model.onReturn() },
-                onEscape: { model.onEscape() },
-                onCreate: { model.textField = $0 }
-            )
-            .frame(maxWidth: .infinity)
-            if model.phase.isBusy {
-                Button { model.onStop() } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .frame(width: 30, height: 30)
-                        .background(Circle().fill(Color.white.opacity(0.14)))
-                }
-                .buttonStyle(CommandPanelPressStyle())
-                .help("Stop (press Esc twice)")
-                .accessibilityLabel("Stop")
-            }
-            CommandPanelMicButton(isListening: model.isListening, meter: meter) { model.onToggleVoice() }
-            CommandPanelMenu(model: model)
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 12)
-        .background(CommandPanelDragArea())
-    }
-
-    private var glyphBackground: Color {
-        switch model.phase {
-        case .error: return Color.red.opacity(0.18)
-        case .idle: return Color.uiAccent.opacity(0.14)
-        default: return Color.uiAccent.opacity(0.2)
+        CommandBarRow(model: model, glyph: .emberBreathing, allowsMinimize: true) {
+            CommandBarTranscript(text: model.liveTranscript)
+                .allowsHitTesting(false)
+        } trailing: {
+            CommandBarMicButton(isListening: true, diameter: 28, meter: meter) { model.onToggleVoice() }
         }
     }
 }
 
-/// Idle dot, thinking pulse, acting spinner, confirm/paused/error symbols.
-private struct CommandPanelStatusGlyph: View {
-    let phase: AgentPhase
+/// Live words in the text column, newest visible; "Listening…" before any arrive.
+private struct CommandBarTranscript: View {
+    let text: String?
+
+    var body: some View {
+        if let text, !text.isEmpty {
+            Text(text)
+                .font(.system(size: 15))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.head)
+        } else {
+            Text("Listening…")
+                .font(.system(size: 15))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
+private struct CommandBarTranscribingRow: View {
+    @ObservedObject var model: CommandPanelModel
+
+    var body: some View {
+        CommandBarRow(model: model, glyph: .ember, allowsMinimize: true) {
+            HStack(alignment: .lastTextBaseline, spacing: 2) {
+                Text(model.settlingTranscript ?? "")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.primary)
+                    .opacity(0.6)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                CommandBarEllipsis()
+            }
+            .allowsHitTesting(false)
+        } trailing: {
+            CommandBarTranscribingDots()
+        }
+    }
+}
+
+/// Working, the steering top row, confirming, error (not key) and finished: glyph, headline, and while
+/// busy the elapsed time and Stop.
+private struct CommandBarStatusRow: View {
+    @ObservedObject var model: CommandPanelModel
+
+    private var glyph: CommandBarGlyphKind {
+        switch model.surface {
+        case .confirming: return .hand
+        case .error: return .error
+        case .finished: return model.outcome == .stopped ? .stopped : .check
+        default:
+            switch model.phase {
+            case .acting: return .arc
+            case .paused: return .pause
+            default: return .emberBreathing
+            }
+        }
+    }
+
+    var body: some View {
+        let isSteeringTop = model.surface == .steering
+        let headline = model.headline
+        CommandBarRow(model: model,
+                      height: isSteeringTop ? CommandPanelView.steeringTopRowHeight : CommandPanelView.rowHeight,
+                      glyph: glyph, allowsMinimize: true) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                CommandBarHeadline(text: headline.text, emphasized: headline.emphasized, quietStyle: isSteeringTop)
+                if model.surface == .finished, let latency = model.latencyText {
+                    Text(" · \(latency)")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .allowsHitTesting(false)
+        } trailing: {
+            if model.phase.isBusy {
+                HStack(spacing: CommandPanelView.controlGap) {
+                    CommandBarElapsed(startedAt: model.taskStartedAt, escapeArmed: model.escapeArmed,
+                                      tooltip: model.latencyText)
+                    CommandBarStopButton { model.onStop() }
+                }
+            }
+        }
+        .help(model.surface == .working || model.surface == .steering
+              ? (model.messages.first(where: { $0.role == .user })?.text ?? "") : "")
+    }
+}
+
+private struct CommandBarHeadline: View {
+    let text: String
+    let emphasized: Bool
+    /// The steering top row: always 13 pt secondary.
+    let quietStyle: Bool
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: quietStyle ? 13 : 13.5, weight: emphasized && !quietStyle ? .medium : .regular))
+            .foregroundStyle(emphasized && !quietStyle ? HierarchicalShapeStyle.primary : .secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .contentTransition(.opacity)
+            .animation(.easeOut(duration: 0.18), value: text)
+    }
+}
+
+private struct CommandBarFieldRow: View {
+    @ObservedObject var model: CommandPanelModel
+    let meter: CommandPanelVoiceMeter
+    let glyph: CommandBarGlyphKind
+    let placeholder: String
+    let isFirst: Bool
+    let showsModelMenu: Bool
+
+    var body: some View {
+        CommandBarRow(model: model, glyph: glyph, allowsMinimize: isFirst) {
+            if model.isListening {
+                CommandBarTranscript(text: model.liveTranscript)
+                    .allowsHitTesting(false)
+            } else {
+                CommandPanelTextField(
+                    text: $model.input,
+                    placeholder: placeholder,
+                    fontSize: 15,
+                    onReturn: { model.onReturn() },
+                    onEscape: { model.onEscape() },
+                    onEdit: { model.onTextEdited() },
+                    onCreate: {
+                        model.textField = $0
+                        model.onFieldCreated()
+                    }
+                )
+            }
+        } trailing: {
+            HStack(spacing: CommandPanelView.controlGap) {
+                if showsModelMenu && !model.isListening {
+                    CommandBarModelMenu(model: model)
+                }
+                CommandBarMicButton(isListening: model.isListening, diameter: 28,
+                                    meter: model.isListening ? meter : nil) { model.onToggleVoice() }
+            }
+        }
+    }
+}
+
+// MARK: - Glyphs
+
+private enum CommandBarGlyphKind: Equatable {
+    case none, ember, emberBreathing, ring, arc, hand, check, stopped, error, pause, info
+}
+
+/// The glyph column: Freefall's ember (still or breathing), the acting arc, and state symbols.
+private struct CommandBarGlyph: View {
+    let kind: CommandBarGlyphKind
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.commandBarAnimates) private var animates
 
     var body: some View {
         Group {
-            switch phase {
-            case .idle:
-                Image(systemName: "sparkle")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.uiAccent)
-            case .starting, .thinking:
-                if reduceMotion {
-                    Circle().fill(Color.uiAccent).frame(width: 8, height: 8)
+            switch kind {
+            case .none:
+                Color.clear.frame(width: 1, height: 1)
+            case .ember:
+                Circle().fill(Color.uiAccent).frame(width: 7, height: 7)
+            case .emberBreathing:
+                if reduceMotion || !animates {
+                    Circle().fill(Color.uiAccent).frame(width: 7, height: 7)
                 } else {
-                    Circle().fill(Color.uiAccent).frame(width: 8, height: 8)
-                        .phaseAnimator([1.0, 0.3]) { dot, opacity in
+                    Circle().fill(Color.uiAccent).frame(width: 7, height: 7)
+                        .phaseAnimator([1.0, 0.35]) { dot, opacity in
                             dot.opacity(opacity)
-                        } animation: { _ in .easeInOut(duration: 0.75) }
+                        } animation: { _ in .easeInOut(duration: 1.4) }
                 }
-            case .acting:
-                ProgressView().controlSize(.small).scaleEffect(0.8)
-            case .confirming:
-                Image(systemName: "hand.raised.fill").font(.system(size: 13)).foregroundStyle(Color.uiAccent)
-            case .paused:
-                Image(systemName: "pause.fill").font(.system(size: 12)).foregroundStyle(.secondary)
+            case .ring:
+                Circle().strokeBorder(Color.uiAccent, lineWidth: 1.5).frame(width: 7, height: 7)
+            case .arc:
+                CommandBarArc()
+            case .hand:
+                Image(systemName: "hand.raised.fill").font(.system(size: 12)).foregroundStyle(Color.uiAccent)
+            case .check:
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 14)).foregroundStyle(Color.uiAccent)
+            case .stopped:
+                ZStack {
+                    Circle().fill(Color.primary.opacity(0.08))
+                    Image(systemName: "stop.fill").font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+                .frame(width: 16, height: 16)
             case .error:
-                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 13)).foregroundStyle(.red)
+                Image(systemName: "exclamationmark.circle.fill").font(.system(size: 14))
+                    .foregroundStyle(Color(nsColor: .systemRed))
+            case .pause:
+                Image(systemName: "pause.fill").font(.system(size: 10)).foregroundStyle(.secondary)
+            case .info:
+                Image(systemName: "info.circle").font(.system(size: 12)).foregroundStyle(.tertiary)
             }
         }
         .accessibilityElement()
-        .accessibilityLabel(Self.label(for: phase))
+        .accessibilityLabel(Self.label(for: kind))
+        .accessibilityHidden(kind == .none)
     }
 
-    private static func label(for phase: AgentPhase) -> String {
-        switch phase {
-        case .idle: return "Ready"
-        case .starting: return "Starting"
-        case .thinking: return "Thinking"
-        case .acting: return "Working"
-        case .confirming: return "Waiting for confirmation"
-        case .paused: return "Paused"
-        case let .error(message): return "Error: \(message)"
+    private static func label(for kind: CommandBarGlyphKind) -> String {
+        switch kind {
+        case .none, .ember, .ring: return "Ready"
+        case .emberBreathing: return "Thinking"
+        case .arc: return "Working"
+        case .hand: return "Waiting for your OK"
+        case .check: return "Done"
+        case .stopped: return "Stopped"
+        case .error: return "Error"
+        case .pause: return "Paused"
+        case .info: return "Hint"
         }
     }
 }
 
-private struct CommandPanelMicButton: View {
+/// Three quarters of a ring, turning once every 0.9 s; a still, faint full ring under Reduce Motion.
+private struct CommandBarArc: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.commandBarAnimates) private var animates
+
+    var body: some View {
+        if reduceMotion {
+            Circle()
+                .stroke(Color.uiAccent.opacity(0.5), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                .frame(width: 12, height: 12)
+        } else {
+            TimelineView(.animation(minimumInterval: nil, paused: !animates)) { context in
+                let turn = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9
+                Circle()
+                    .trim(from: 0, to: 0.75)
+                    .stroke(Color.uiAccent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .frame(width: 12, height: 12)
+                    .rotationEffect(.degrees(turn * 360))
+            }
+        }
+    }
+}
+
+/// Three dots that pulse in turn after committed words; a still "…" under Reduce Motion. They sit on the
+/// text baseline like a real ellipsis and share the words' dimmed tone (never brighter than the text).
+private struct CommandBarEllipsis: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.commandBarAnimates) private var animates
+    /// The committed words are primary at 60%; the dots peak at the same tone.
+    private static let tone: Double = 0.6
+
+    var body: some View {
+        if reduceMotion {
+            Text("…").font(.system(size: 15)).foregroundStyle(.primary).opacity(Self.tone)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animates)) { context in
+                let t = context.date.timeIntervalSinceReferenceDate
+                HStack(spacing: 2.5) {
+                    ForEach(0..<3, id: \.self) { index in
+                        let phase = ((t - Double(index) * 0.15) / 0.9).truncatingRemainder(dividingBy: 1)
+                        let wave = 0.5 - 0.5 * cos(2 * .pi * (phase < 0 ? phase + 1 : phase))
+                        Circle()
+                            .fill(Color.primary)
+                            .frame(width: 3, height: 3)
+                            .opacity(Self.tone * (0.3 + 0.7 * wave))
+                    }
+                }
+                // Bottom of the dots on the words' baseline (a shape's baseline is its bottom edge).
+                .alignmentGuide(.lastTextBaseline) { $0[.bottom] }
+                .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+/// Where the waveform was, while committed words wait for the task to start.
+private struct CommandBarTranscribingDots: View {
+    var body: some View {
+        HStack(spacing: 5) {
+            ForEach(0..<3, id: \.self) { _ in
+                Circle().fill(Color.uiAccent.opacity(0.4)).frame(width: 4, height: 4)
+            }
+        }
+        .frame(width: 88, height: 28)
+        .accessibilityLabel("Sending")
+    }
+}
+
+// MARK: - Controls
+
+/// Reports whether the pointer (from the hosting view's tracking) is over this view.
+private struct CommandBarHoverReader<Content: View>: View {
+    @EnvironmentObject private var pointer: CommandBarPointer
+    @State private var frame: CGRect = .zero
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View {
+        content(pointer.location.map { frame.contains($0) } ?? false)
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(CommandBarPointer.space)) }) { frame = $0 }
+    }
+}
+
+private struct CommandBarIconButtonStyle: ButtonStyle {
+    let diameter: CGFloat
+    let hovered: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(hovered ? HierarchicalShapeStyle.primary : .secondary)
+            .frame(width: diameter, height: diameter)
+            .background(Circle().fill(Color.primary.opacity(configuration.isPressed ? 0.14 : hovered ? 0.08 : 0)))
+            .contentShape(Circle())
+    }
+}
+
+private struct CommandBarMicButton: View {
     let isListening: Bool
+    let diameter: CGFloat
+    let meter: CommandPanelVoiceMeter?
+    let action: () -> Void
+
+    var body: some View {
+        if isListening, let meter {
+            CommandBarWaveformButton(meter: meter, action: action)
+        } else {
+            CommandBarHoverReader { hovered in
+                Button(action: action) {
+                    Image(systemName: "mic")
+                        .font(.system(size: diameter < 28 ? 12 : 13, weight: .medium))
+                }
+                .buttonStyle(CommandBarIconButtonStyle(diameter: diameter, hovered: hovered))
+            }
+            .help("Speak (⌘D)")
+            .accessibilityLabel("Speak")
+        }
+    }
+}
+
+/// 13 accent bars mirrored around the center, driven by the meter's recent levels. It is data, so it
+/// stays under Reduce Motion (and does nothing while the room is quiet).
+private struct CommandBarWaveformButton: View {
     @ObservedObject var meter: CommandPanelVoiceMeter
     let action: () -> Void
 
-    private static let barWeights: [CGFloat] = [0.45, 0.8, 1.0, 0.7, 0.4]
-
     var body: some View {
+        let heights = CommandBarWaveform.heights(history: meter.history)
         Button(action: action) {
-            ZStack {
-                if isListening {
-                    Circle().fill(Color.uiAccent.opacity(0.16))
-                    HStack(spacing: 2) {
-                        ForEach(Self.barWeights.indices, id: \.self) { index in
-                            Capsule()
-                                .fill(Color.uiAccent)
-                                .frame(width: 2.5, height: 3 + 11 * meter.level * Self.barWeights[index])
-                        }
-                    }
-                    .animation(.easeOut(duration: 0.08), value: meter.level)
-                } else {
-                    Circle().fill(Color.white.opacity(0.08))
-                    Image(systemName: "mic.fill")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.75))
+            HStack(spacing: 2.5) {
+                ForEach(heights.indices, id: \.self) { index in
+                    RoundedRectangle(cornerRadius: 1.25, style: .continuous)
+                        .fill(Color.uiAccent)
+                        .frame(width: 2.5, height: heights[index])
                 }
             }
-            .frame(width: 30, height: 30)
-            .contentShape(Circle())
+            .animation(.easeOut(duration: 0.08), value: heights)
+            .frame(width: 88, height: 28)
+            .background(Capsule().fill(Color.uiAccent.opacity(0.14)))
+            .contentShape(Capsule())
         }
-        .buttonStyle(CommandPanelPressStyle())
-        .help(isListening ? "Stop listening" : "Speak an instruction")
-        .accessibilityLabel(isListening ? "Stop listening" : "Start voice input")
+        .buttonStyle(CommandBarPressStyle())
+        .help("Stop listening (⌘D)")
+        .accessibilityLabel("Stop listening")
     }
 }
 
-private struct CommandPanelMenu: View {
+private struct CommandBarPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.75 : 1)
+    }
+}
+
+/// Stop: a labelled red capsule, shown whenever a task runs.
+private struct CommandBarStopButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        CommandBarHoverReader { hovered in
+            Button(action: action) {
+                HStack(spacing: 5) {
+                    Image(systemName: "stop.fill").font(.system(size: 8, weight: .bold))
+                    Text("Stop").font(.system(size: 12.5, weight: .semibold))
+                }
+            }
+            .buttonStyle(CommandBarStopStyle(hovered: hovered))
+        }
+        .help("Stop (Esc Esc)")
+        .accessibilityLabel("Stop task")
+    }
+}
+
+private struct CommandBarStopStyle: ButtonStyle {
+    let hovered: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    func makeBody(configuration: Configuration) -> some View {
+        let base: Double = colorScheme == .dark ? 0.18 : 0.12
+        let fill = base + (configuration.isPressed ? 0.14 : hovered ? 0.08 : 0)
+        configuration.label
+            .foregroundStyle(Color(nsColor: .systemRed))
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(Capsule().fill(Color(nsColor: .systemRed).opacity(fill)))
+            .contentShape(Capsule())
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+    }
+}
+
+/// The minimize X that replaces the glyph while the pointer rests on the bar. It only hides the bar.
+private struct CommandBarMinimizeButton: View {
+    let hotKeyName: String
+    let action: () -> Void
+
+    var body: some View {
+        CommandBarHoverReader { hovered in
+            Button(action: action) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 7.5, weight: .bold))
+                    .foregroundStyle(hovered ? HierarchicalShapeStyle.primary : .secondary)
+                    .frame(width: 16, height: 16)
+                    .background(Circle().fill(Color.primary.opacity(hovered ? 0.16 : 0.10)))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(CommandBarPressStyle())
+        }
+        .help(hotKeyName.isEmpty ? "Minimize" : "Minimize (\(hotKeyName))")
+        .accessibilityLabel("Minimize")
+    }
+}
+
+/// Elapsed task time (m:ss); for a second after the first Esc, how to stop instead.
+private struct CommandBarElapsed: View {
+    let startedAt: Date?
+    let escapeArmed: Bool
+    let tooltip: String?
+    @Environment(\.commandBarAnimates) private var animates
+
+    var body: some View {
+        Group {
+            if escapeArmed {
+                Text("Esc again to stop")
+                    .foregroundStyle(.secondary)
+            } else if let startedAt, !animates {
+                Text(CommandBarTiming.elapsedText(Date().timeIntervalSince(startedAt)))
+                    .foregroundStyle(.tertiary)
+            } else if let startedAt {
+                TimelineView(.periodic(from: startedAt, by: 1)) { context in
+                    Text(CommandBarTiming.elapsedText(context.date.timeIntervalSince(startedAt)))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .font(.system(size: 11).monospacedDigit())
+        .lineLimit(1)
+        .fixedSize()
+        .help(tooltip ?? "")
+    }
+}
+
+/// The model picker: plain tertiary text and a small chevron, no pill.
+private struct CommandBarModelMenu: View {
     @ObservedObject var model: CommandPanelModel
 
     var body: some View {
-        Menu {
-            let selection = Binding(get: { model.modelID }, set: { model.onSelectModel($0) })
-            ForEach(model.modelSections) { section in
-                Section(section.title) {
-                    Picker(section.title, selection: selection) {
-                        ForEach(section.choices) { choice in
-                            Text(choice.menuTitle).tag(choice.id)
+        CommandBarHoverReader { hovered in
+            Menu {
+                let selection = Binding(get: { model.modelID }, set: { model.onSelectModel($0) })
+                ForEach(model.modelSections) { section in
+                    Section(section.title) {
+                        Picker(section.title, selection: selection) {
+                            ForEach(section.choices) { choice in
+                                Text(choice.menuTitle).tag(choice.id)
+                            }
                         }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
                     }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
                 }
+                Divider()
+                Button("New Conversation") { model.onNewConversation() }
+                Button("Settings…") { model.onSettings() }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(Self.label(for: model.modelID))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        // The name gets the full 120 pt; the chevron sits outside it.
+                        .frame(maxWidth: 120)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7, weight: .semibold))
+                }
+                .foregroundStyle(hovered ? HierarchicalShapeStyle.secondary : .tertiary)
+                .frame(height: 28)
+                .contentShape(Rectangle())
             }
-            Divider()
-            Button("New Conversation") { model.onNewConversation() }
-            Button("Settings…") { model.onSettings() }
-        } label: {
-            // A borderless menu draws its label as plain text, so the pill is drawn around it.
-            Text(ModelChoice.named(model.modelID).name)
-                .font(.system(size: 12, weight: .medium))
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Model")
+            .accessibilityValue(ModelChoice.named(model.modelID).name)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .padding(.leading, 11)
-        .padding(.trailing, 25)
-        .frame(height: 28)
-        .background(Capsule().fill(Color.white.opacity(0.09)))
-        .overlay(alignment: .trailing) {
-            Image(systemName: "chevron.down")
-                .font(.system(size: 8.5, weight: .bold))
-                .foregroundStyle(Color.white.opacity(0.6))
-                .padding(.trailing, 11)
-                .allowsHitTesting(false)
-        }
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.1), lineWidth: 0.5))
         .help(ModelChoice.named(model.modelID).detail)
     }
-}
 
-// MARK: - Details
-
-private struct CommandPanelDetails: View {
-    @ObservedObject var model: CommandPanelModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let hint = model.setupHint {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "info.circle.fill").foregroundStyle(Color.uiAccent)
-                    Text(CommandPanelCommandText.attributed(hint, baseSize: 12.5))
-                        .font(.system(size: 12.5))
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.06)))
-            }
-            if let transcript = model.liveTranscript, !transcript.isEmpty {
-                Text(transcript)
-                    .font(.system(size: 13).italic())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if !model.messages.isEmpty {
-                CommandPanelConversation(
-                    messages: model.messages,
-                    errorActions: CommandPanelErrorActions(
-                        retryInstruction: model.retryInstruction,
-                        onRetry: { model.onRetry() },
-                        onSettings: { model.onSettings() }))
-            }
-            if let question = model.confirmation {
-                CommandPanelConfirmCard(question: question, showsKeys: model.panelIsKey, onAnswer: { model.onConfirm($0) })
-            }
-            if !(model.activity ?? "").isEmpty || model.latencyText != nil {
-                HStack(spacing: 8) {
-                    Text(model.activity ?? "")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 8)
-                    if let latency = model.latencyText {
-                        Text(latency)
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.white.opacity(0.06)))
-                            .help("Latency of the last model turn")
-                    }
-                }
-            }
+    /// The model's short name without a trailing "-free" / ":free" (the tooltip and the menu still say it is
+    /// free), so long free model ids stay readable in the 120 pt label.
+    static func label(for id: String) -> String {
+        var name = ModelChoice.named(id).name
+        for suffix in ["-free", ":free"] where name.count > suffix.count && name.lowercased().hasSuffix(suffix) {
+            name.removeLast(suffix.count)
+            break
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 14)
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.white.opacity(0.1)).frame(height: 0.5).padding(.horizontal, 14)
-        }
+        return name
     }
 }
 
-/// Buttons on the newest error: run the task again, or open Settings to fix the provider.
-private struct CommandPanelErrorActions {
-    let retryInstruction: String?
-    let onRetry: () -> Void
-    let onSettings: () -> Void
-}
-
-/// The current task's messages; grows up to `maxHeight`, then scrolls with the newest visible.
-private struct CommandPanelConversation: View {
-    let messages: [CommandPanelModel.Message]
-    let errorActions: CommandPanelErrorActions
-    @State private var contentHeight: CGFloat = 0
-    private static let maxHeight: CGFloat = 260
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(messages) { message in
-                        CommandPanelMessageView(message: message,
-                                                actions: message.id == messages.last?.id ? errorActions : nil)
-                            .id(message.id)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                // Measured directly: a preference key from inside the scroll view never arrived in this panel,
-                // which left the conversation 1 pt tall (messages, errors included, cut off to a sliver).
-                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
-            }
-            .scrollIndicators(contentHeight > Self.maxHeight ? .automatic : .never)
-            .frame(height: min(max(contentHeight, 1), Self.maxHeight))
-            .onAppear { scrollToBottom(proxy) }
-            .onChange(of: messages.last?.id) { scrollToBottom(proxy) }
-            .onChange(of: contentHeight) { scrollToBottom(proxy) }
-        }
-    }
-
-    private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        guard let last = messages.last?.id else { return }
-        proxy.scrollTo(last, anchor: .bottom)
-    }
-}
-
-private struct CommandPanelMessageView: View {
-    let message: CommandPanelModel.Message
-    /// Set on the newest message only; shown when it is an error.
-    let actions: CommandPanelErrorActions?
-
-    var body: some View {
-        switch message.role {
-        case .user:
-            Text(message.text)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        case .agent:
-            Text(message.text)
-                .font(.system(size: 13))
-                .foregroundStyle(.primary.opacity(0.9))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        case .error:
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.red)
-                    Text(CommandPanelCommandText.attributed(message.text, baseSize: 12.5))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Color(nsColor: .systemRed).opacity(0.95))
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let actions {
-                    HStack(spacing: 8) {
-                        Spacer()
-                        Button("Settings…") { actions.onSettings() }
-                            .buttonStyle(CommandPanelCardButtonStyle(prominent: false))
-                        if let instruction = actions.retryInstruction {
-                            Button("Try Again") { actions.onRetry() }
-                                .buttonStyle(CommandPanelCardButtonStyle(prominent: true))
-                                .help("Run “\(instruction.truncatedForDisplay(60))” again")
-                        }
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.red.opacity(0.12)))
-        }
-    }
-}
-
-private struct CommandPanelConfirmCard: View {
-    let question: String
-    /// Return / Escape only answer while the panel has keyboard focus; otherwise the keys aren't shown.
-    let showsKeys: Bool
-    let onAnswer: (Bool) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Freefall wants to:")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            Text(question)
-                .font(.system(size: 13.5, weight: .medium))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Spacer()
-                Button { onAnswer(false) } label: {
-                    CommandPanelKeyLabel(title: "Cancel", key: showsKeys ? "esc" : nil)
-                }
-                .buttonStyle(CommandPanelCardButtonStyle(prominent: false))
-                Button { onAnswer(true) } label: {
-                    CommandPanelKeyLabel(title: "Continue", key: showsKeys ? "↩" : nil)
-                }
-                .buttonStyle(CommandPanelCardButtonStyle(prominent: true))
-            }
-        }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.06)))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.uiAccent.opacity(0.45), lineWidth: 1)
-        )
-    }
-}
-
-private struct CommandPanelKeyLabel: View {
-    let title: String
-    let key: String?
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Text(title).font(.system(size: 12.5, weight: .medium))
-            if let key {
-                Text(key).font(.system(size: 10.5, weight: .medium)).opacity(0.6)
-            }
-        }
-    }
-}
-
-// MARK: - Styles and AppKit bridges
-
-private struct CommandPanelPressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(.primary)
-            .opacity(configuration.isPressed ? 0.6 : 1)
-    }
-}
-
-private struct CommandPanelCardButtonStyle: ButtonStyle {
+/// Text buttons in sheets: 28 pt, secondary (neutral fill) or prominent (accent fill).
+private struct CommandBarButtonStyle: ButtonStyle {
     let prominent: Bool
+    var hovered = false
     private static let prominentText = Color(nsColor: OverlayDrawing.legibleTextColor(on: Brand.accent))
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .font(.system(size: 13, weight: prominent ? .semibold : .medium))
             .padding(.horizontal, 12)
-            .padding(.vertical, 5)
+            .frame(height: 28)
             .foregroundStyle(prominent ? Self.prominentText : Color.primary)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(prominent ? Color.uiAccent : Color.white.opacity(0.1))
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(prominent ? Color.uiAccent : Color.primary.opacity(hovered ? 0.13 : 0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white.opacity(prominent && hovered ? 0.08 : 0))
             )
             .opacity(configuration.isPressed ? 0.75 : 1)
             .contentShape(Rectangle())
     }
 }
 
-/// Dark HUD material with rounded corners (masked so the behind-window blur is clipped too).
-private struct CommandPanelBackground: NSViewRepresentable {
-    let cornerRadius: CGFloat
+private struct CommandBarTextButton: View {
+    let title: String
+    let prominent: Bool
+    var key: String?
+    let action: () -> Void
+
+    var body: some View {
+        CommandBarHoverReader { hovered in
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    Text(title)
+                    if let key {
+                        Text(key).font(.system(size: 11)).opacity(0.55)
+                    }
+                }
+            }
+            .buttonStyle(CommandBarButtonStyle(prominent: prominent, hovered: hovered))
+        }
+    }
+}
+
+// MARK: - Sheet
+
+/// What shows below the rows: the setup hint, the latest reply, the conversation, the confirmation or the error.
+private struct CommandBarSheet: View {
+    @ObservedObject var model: CommandPanelModel
+    let meter: CommandPanelVoiceMeter
+
+    var body: some View {
+        Group {
+            if model.showsHistory {
+                CommandBarHistory(model: model)
+                    .padding(.bottom, CommandPanelView.conversationBottom)
+            } else {
+                switch model.surface {
+                case .typing:
+                    if let hint = model.setupHint {
+                        CommandBarHint(text: hint)
+                            .padding(.bottom, CommandPanelView.sheetBottom)
+                    }
+                case .confirming:
+                    if let question = model.confirmation {
+                        VStack(spacing: 0) {
+                            CommandBarConfirm(question: question, showsKeys: model.panelIsKey) { model.onConfirm($0) }
+                            if model.panelIsKey {
+                                // Typed words answer the card as a steer (it declines, then sends them).
+                                CommandBarFieldRow(model: model, meter: meter, glyph: .none,
+                                                   placeholder: "Or tell Freefall what to do instead…",
+                                                   isFirst: false, showsModelMenu: false)
+                            }
+                        }
+                    }
+                case .error:
+                    if let message = model.newestError {
+                        CommandBarErrorBody(message: message,
+                                            retryInstruction: model.retryInstruction,
+                                            onRetry: { model.onRetry() },
+                                            onSettings: { model.onSettings() })
+                    }
+                default:
+                    if let reply = model.latestReply {
+                        CommandBarReply(message: reply)
+                            .padding(.bottom, CommandPanelView.sheetBottom)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(CommandPanelDragArea(onClick: { model.onRowClicked() }, onDragStarted: { model.onDragStarted() },
+                                         onDragEnded: { model.onDragEnded() }))
+    }
+}
+
+private struct CommandBarHint: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            CommandBarGlyph(kind: .info)
+                .frame(width: CommandPanelView.glyphWidth)
+                .padding(.leading, CommandPanelView.leadingPadding)
+                .padding(.trailing, CommandPanelView.glyphGap)
+            Text(CommandPanelCommandText.attributed(text, baseSize: 12.5))
+                .font(.system(size: 12.5))
+                .foregroundStyle(.secondary)
+                .lineSpacing(2)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.trailing, CommandPanelView.sheetTextTrailing)
+    }
+}
+
+/// The newest reply in a scroll area of up to 220 pt, with a top fade once scrolled.
+private struct CommandBarReply: View {
+    let message: CommandPanelModel.Message
+
+    var body: some View {
+        CommandBarFadingScroll(maxHeight: CommandPanelView.replyMaxHeight, fade: 16, pinnedID: nil) {
+            Text(message.text)
+                .font(.system(size: 14))
+                .foregroundStyle(.primary)
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, CommandPanelView.textColumnX)
+                .padding(.trailing, CommandPanelView.sheetTextTrailing)
+                .id(message.id)
+                .transition(.opacity)
+        }
+        .animation(.easeOut(duration: 0.14), value: message.id)
+    }
+}
+
+/// The current task's history, oldest first, pinned to the newest.
+private struct CommandBarHistory: View {
+    @ObservedObject var model: CommandPanelModel
+
+    var body: some View {
+        let messages = model.messages
+        let newestErrorID = model.newestError?.id
+        CommandBarFadingScroll(maxHeight: CommandPanelView.historyMaxHeight, fade: 20, pinnedID: messages.last?.id) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+                    CommandBarHistoryItem(
+                        message: message,
+                        actions: message.id == newestErrorID
+                            ? CommandBarErrorActions(retryInstruction: model.retryInstruction,
+                                                     onRetry: { model.onRetry() }, onSettings: { model.onSettings() })
+                            : nil)
+                        .padding(.top, index == 0 ? 0 : Self.spacing(after: messages[index - 1], before: message))
+                        .id(message.id)
+                }
+            }
+        }
+    }
+
+    /// 4 pt between a user line and its reply, 12 between turns.
+    private static func spacing(after previous: CommandPanelModel.Message, before message: CommandPanelModel.Message) -> CGFloat {
+        previous.role == .user && message.role != .user ? 4 : CommandPanelView.sheetSpacing
+    }
+}
+
+/// Buttons on the newest error: run the task again, or open Settings to fix the provider.
+private struct CommandBarErrorActions {
+    let retryInstruction: String?
+    let onRetry: () -> Void
+    let onSettings: () -> Void
+}
+
+private struct CommandBarHistoryItem: View {
+    let message: CommandPanelModel.Message
+    let actions: CommandBarErrorActions?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                hangingGlyph
+                    .frame(width: CommandPanelView.glyphWidth)
+                    .padding(.leading, CommandPanelView.leadingPadding)
+                    .padding(.trailing, CommandPanelView.glyphGap)
+                text
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.trailing, CommandPanelView.sheetTextTrailing)
+            if let actions {
+                CommandBarErrorButtons(actions: actions)
+                    .padding(.top, CommandPanelView.sheetSpacing)
+            }
+        }
+    }
+
+    @ViewBuilder private var hangingGlyph: some View {
+        switch message.role {
+        case .user where message.isSteer:
+            Image(systemName: "arrow.turn.down.right")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+                .accessibilityLabel("Follow-up")
+        case .error:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(Color(nsColor: .systemRed))
+                .accessibilityLabel("Error")
+        default:
+            Color.clear.frame(width: 1, height: 1)
+        }
+    }
+
+    @ViewBuilder private var text: some View {
+        switch message.role {
+        case .user:
+            Text(message.text)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+        case .agent:
+            Text(message.text)
+                .font(.system(size: 14))
+                .foregroundStyle(.primary)
+                .lineSpacing(3)
+        case .error:
+            Text(CommandPanelCommandText.attributed(message.text, baseSize: 13))
+                .font(.system(size: 13))
+                .foregroundStyle(.primary)
+                .lineSpacing(2)
+        }
+    }
+}
+
+private struct CommandBarErrorButtons: View {
+    let actions: CommandBarErrorActions
+
+    var body: some View {
+        HStack(spacing: CommandPanelView.controlGap) {
+            Spacer(minLength: 0)
+            CommandBarTextButton(title: "Settings…", prominent: false) { actions.onSettings() }
+            if let instruction = actions.retryInstruction {
+                CommandBarTextButton(title: "Try Again", prominent: true) { actions.onRetry() }
+                    .help("Run “\(instruction.truncatedForDisplay(60))” again")
+            }
+        }
+        .padding(.trailing, CommandPanelView.buttonRowTrailing)
+    }
+}
+
+/// The error message in primary text (only the glyph is red), then Settings… and Try Again.
+private struct CommandBarErrorBody: View {
+    let message: CommandPanelModel.Message
+    let retryInstruction: String?
+    let onRetry: () -> Void
+    let onSettings: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(CommandPanelCommandText.attributed(message.text, baseSize: 13))
+                .font(.system(size: 13))
+                .foregroundStyle(.primary)
+                .lineSpacing(2)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, CommandPanelView.textColumnX)
+                .padding(.trailing, CommandPanelView.sheetTextTrailing)
+            CommandBarErrorButtons(actions: CommandBarErrorActions(retryInstruction: retryInstruction,
+                                                                   onRetry: onRetry, onSettings: onSettings))
+                .padding(.top, 14)
+        }
+        .padding(.bottom, CommandPanelView.sheetBottom)
+    }
+}
+
+private struct CommandBarConfirm: View {
+    let question: String
+    /// Return / Escape only answer while the panel has keyboard focus; otherwise the keys aren't shown.
+    let showsKeys: Bool
+    let onAnswer: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(question)
+                .font(.system(size: 15))
+                .foregroundStyle(.primary)
+                .lineSpacing(2)
+                .lineLimit(6)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, CommandPanelView.textColumnX)
+                .padding(.trailing, CommandPanelView.sheetTextTrailing)
+            HStack(spacing: CommandPanelView.controlGap) {
+                Spacer(minLength: 0)
+                CommandBarTextButton(title: "Cancel", prominent: false, key: showsKeys ? "esc" : nil) { onAnswer(false) }
+                CommandBarTextButton(title: "Continue", prominent: true, key: showsKeys ? "↩" : nil) { onAnswer(true) }
+            }
+            .padding(.top, 14)
+            .padding(.trailing, CommandPanelView.buttonRowTrailing)
+        }
+        .padding(.bottom, CommandPanelView.sheetBottom)
+    }
+}
+
+/// A scroll area that grows with its content up to `maxHeight`, fades its top edge once scrolled, and
+/// optionally stays pinned to the newest item.
+private struct CommandBarFadingScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    let fade: CGFloat
+    let pinnedID: UUID?
+    @ViewBuilder let content: () -> Content
+    @State private var contentHeight: CGFloat = 0
+    @State private var offset: CGFloat = 0
+    private let space = "commandBarScroll"
+
+    var body: some View {
+        let overflows = contentHeight > maxHeight
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                content()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // Measured directly: a preference key from inside the scroll view never arrived in this panel,
+                    // which left the conversation 1 pt tall (messages, errors included, cut off to a sliver).
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
+                    .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(space)).minY }) { offset = $0 }
+            }
+            .coordinateSpace(name: space)
+            .scrollIndicators(overflows ? .automatic : .never)
+            .scrollDisabled(!overflows)
+            .frame(height: min(max(contentHeight, 1), maxHeight))
+            .mask {
+                if overflows && offset < -0.5 {
+                    VStack(spacing: 0) {
+                        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                            .frame(height: fade)
+                        Color.black
+                    }
+                } else {
+                    Color.black
+                }
+            }
+            .onAppear { scrollToPinned(proxy) }
+            .onChange(of: pinnedID) { scrollToPinned(proxy) }
+            .onChange(of: contentHeight) { scrollToPinned(proxy) }
+        }
+    }
+
+    private func scrollToPinned(_ proxy: ScrollViewProxy) {
+        guard let pinnedID else { return }
+        proxy.scrollTo(pinnedID, anchor: .bottom)
+    }
+}
+
+// MARK: - Material and edges
+
+private struct CommandBarDebugBackdropKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private struct CommandBarAnimatesKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    /// Snapshot mode: an opaque stand-in for the material (behind-window blur and glass can't be captured offscreen).
+    var commandBarDebugBackdrop: Bool {
+        get { self[CommandBarDebugBackdropKey.self] }
+        set { self[CommandBarDebugBackdropKey.self] = newValue }
+    }
+
+    /// False while the bar is off screen: looping animations pause instead of redrawing a hidden window.
+    var commandBarAnimates: Bool {
+        get { self[CommandBarAnimatesKey.self] }
+        set { self[CommandBarAnimatesKey.self] = newValue }
+    }
+}
+
+extension Color {
+    /// The bar's 0.5 pt edge: black 10% in light, white 14% in dark.
+    static let commandBarHairline = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.uiIsDark
+            ? NSColor.white.withAlphaComponent(0.14)
+            : NSColor.black.withAlphaComponent(0.10)
+    })
+}
+
+/// Liquid Glass where available, else the system popover material; follows light and dark appearance.
+private struct CommandBarMaterial: View {
+    let radius: CGFloat
+    @Environment(\.commandBarDebugBackdrop) private var debugBackdrop
+
+    var body: some View {
+        if debugBackdrop {
+            Color(nsColor: .windowBackgroundColor).opacity(0.92)
+        } else {
+            #if compiler(>=6.2)
+            if #available(macOS 26, *) {
+                Color.clear.glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            } else {
+                CommandBarEffectView(radius: radius)
+            }
+            #else
+            CommandBarEffectView(radius: radius)
+            #endif
+        }
+    }
+}
+
+/// Behind-window popover material with rounded corners (masked so the blur is clipped too).
+private struct CommandBarEffectView: NSViewRepresentable {
+    let radius: CGFloat
+
+    final class Coordinator {
+        var radius: CGFloat = -1
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
-        view.material = .hudWindow
+        view.material = .popover
         view.blendingMode = .behindWindow
         view.state = .active
-        view.appearance = NSAppearance(named: .darkAqua)
-        view.maskImage = Self.mask(radius: cornerRadius)
+        view.appearance = nil
+        updateNSView(view, context: context)
         return view
     }
 
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        guard context.coordinator.radius != radius else { return }
+        context.coordinator.radius = radius
+        view.maskImage = Self.mask(radius: radius)
+    }
 
     private static func mask(radius: CGFloat) -> NSImage {
         let edge = radius * 2 + 1
@@ -496,26 +1177,57 @@ private struct CommandPanelBackground: NSViewRepresentable {
     }
 }
 
-/// Empty space in the input row that drags the panel.
-private struct CommandPanelDragArea: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView { CommandPanelDragView() }
-    func updateNSView(_ view: NSView, context: Context) {}
+// MARK: - AppKit bridges
+
+/// Empty space that drags the bar. A click that doesn't move it (3 pt or less) focuses the field instead.
+struct CommandPanelDragArea: NSViewRepresentable {
+    var onClick: () -> Void = {}
+    var onDragStarted: () -> Void = {}
+    var onDragEnded: () -> Void = {}
+
+    func makeNSView(context: Context) -> CommandPanelDragView {
+        let view = CommandPanelDragView()
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ view: CommandPanelDragView, context: Context) {
+        view.onClick = onClick
+        view.onDragStarted = onDragStarted
+        view.onDragEnded = onDragEnded
+    }
 }
 
-private final class CommandPanelDragView: NSView {
-    override var mouseDownCanMoveWindow: Bool { true }
+final class CommandPanelDragView: NSView {
+    static let clickThreshold: CGFloat = 3
+    var onClick: (() -> Void)?
+    /// Before the drag loop starts (the controller holds layout until the button is released).
+    var onDragStarted: (() -> Void)?
+    var onDragEnded: (() -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
-        window?.performDrag(with: event)
+        guard let window else { return }
+        let origin = window.frame.origin
+        onDragStarted?()
+        // Synchronous: returns once the button is released.
+        window.performDrag(with: event)
+        let moved = hypot(window.frame.origin.x - origin.x, window.frame.origin.y - origin.y)
+        if moved > Self.clickThreshold { onDragEnded?() } else { onClick?() }
     }
 }
 
 /// A borderless single-line NSTextField. Return/Escape go through the field editor's
 /// command handling, so input-method composition keeps working.
-private struct CommandPanelTextField: NSViewRepresentable {
+struct CommandPanelTextField: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
+    var fontSize: CGFloat = 15
     let onReturn: () -> Void
     let onEscape: () -> Void
+    var onEdit: () -> Void = {}
     let onCreate: (NSTextField) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -526,20 +1238,17 @@ private struct CommandPanelTextField: NSViewRepresentable {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = .systemFont(ofSize: 17, weight: .regular)
-        field.textColor = .white
+        field.font = .systemFont(ofSize: fontSize, weight: .regular)
+        field.textColor = .labelColor
         field.usesSingleLineMode = true
         field.cell?.wraps = false
         field.cell?.isScrollable = true
         field.lineBreakMode = .byClipping
-        field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
-            .font: NSFont.systemFont(ofSize: 17, weight: .regular),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.42),
-        ])
         field.setAccessibilityLabel("Instruction")
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.delegate = context.coordinator
+        applyPlaceholder(to: field, coordinator: context.coordinator)
         onCreate(field)
         return field
     }
@@ -547,11 +1256,22 @@ private struct CommandPanelTextField: NSViewRepresentable {
     func updateNSView(_ field: NSTextField, context: Context) {
         context.coordinator.parent = self
         if field.stringValue != text { field.stringValue = text }
+        applyPlaceholder(to: field, coordinator: context.coordinator)
+    }
+
+    private func applyPlaceholder(to field: NSTextField, coordinator: Coordinator) {
+        guard coordinator.placeholder != placeholder else { return }
+        coordinator.placeholder = placeholder
+        field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
+            .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
+            .foregroundColor: NSColor.placeholderTextColor,
+        ])
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: CommandPanelTextField
+        var placeholder: String?
 
         init(parent: CommandPanelTextField) {
             self.parent = parent
@@ -560,6 +1280,7 @@ private struct CommandPanelTextField: NSViewRepresentable {
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
             parent.text = field.stringValue
+            parent.onEdit()
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {

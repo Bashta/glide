@@ -138,6 +138,10 @@ protocol PanelPresenting: AgentUI {
     func setModel(_ modelID: String)
     /// A persistent hint such as "Claude Code isn't signed in — run `claude auth login`"; nil to clear.
     func setSetupHint(_ text: String?)
+    /// Words the recognizer committed: shown while the task starts (idle), or added as a follow-up (busy).
+    func voiceCommitted(_ text: String)
+    /// The user asked to stop the running task (it ends as Stopped rather than Done).
+    func noteStopRequested()
 }
 
 // MARK: - Voice

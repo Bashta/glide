@@ -162,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = StatusItemController(
             hotKeyName: settings.hotKey.displayName,
             onShowPanel: { [weak self] in self?.showPanel() },
+            onStopTask: { [weak self] in self?.stopTask() },
             onNewConversation: { [weak self] in self?.newConversation() },
             onSettings: { [weak self] in self?.settingsWindow.show() },
             onSetup: { [weak self] in self?.showOnboarding() },
@@ -215,12 +216,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The global shortcut. Hides the panel only when it already has the keyboard; when it is on
     /// screen but unfocused (the agent or the user clicked into another app), the user wants to type.
+    /// A pending confirmation is never hidden this way (hiding declines it): the bar is focused instead.
     private func togglePanel() {
-        if panel.isVisible && panelIsKey {
+        if panel.isVisible && panelIsKey && !panel.hasPendingConfirmation {
             panel.hide()
         } else {
             showPanel()
         }
+    }
+
+    /// Every stop (the bar's Stop, Esc twice anywhere, the menu's Stop Task) goes through here. The bar stays open.
+    private func stopTask() {
+        panel.noteStopRequested()
+        agent.stop()
     }
 
     /// Whether the command panel is the key window. CommandPanelController keeps its window private;
@@ -418,6 +426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func agentPhaseChanged(_ phase: AgentPhase) {
         activity.agentActive = phase.isBusy
+        statusItem?.setBusy(phase.isBusy)
         overlay.setWorking(phase.isBusy && phase != .paused)
         switch phase {
         case .idle:
@@ -459,6 +468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             self.panel.setLiveTranscript(nil)
+            self.panel.voiceCommitted(trimmed)
             self.submitToAgent(trimmed, source: .voice)
         }
         speech.onLevel = { [weak self] level in self?.panel.setVoiceLevel(level) }
@@ -506,7 +516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         activity.onDoubleEscape = { [weak self] in
             guard let self, self.agent.phase.isBusy else { return }
-            self.agent.stop()
+            self.stopTask()
         }
         activity.start()
     }
@@ -569,43 +579,183 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Debug
 
-    /// `Freefall --panel-snapshot <prefix>`: renders the command panel in a few states, then Settings and
-    /// onboarding with API providers selected, to <prefix>-<state>.png, and quits. Settings and onboarding
-    /// use a throwaway defaults domain (the user's settings are never changed) and no Keychain access.
+    /// `Freefall --panel-snapshot <prefix>`: renders the command bar in every state, in light and dark
+    /// appearance, to <prefix>-<state>-<light|dark>.png, then Settings and onboarding with API providers
+    /// selected, to <prefix>-<state>.png, and quits. Settings and onboarding use a throwaway defaults domain
+    /// (the user's settings are never changed) and no Keychain access. Nothing here reads the screen or
+    /// calls the agent or speech: the panel is driven through its AgentUI methods, and the confirmation
+    /// is always declined.
     private func runSnapshots(base: String) async {
         func pause(_ seconds: Double) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
         func save(_ name: String, _ render: (URL) -> String) {
             print(name + ": " + render(URL(fileURLWithPath: base + "-" + name + ".png")))
         }
         setvbuf(stdout, nil, _IOLBF, 0)
-        panel.focusInput()
-        await pause(0.4)
-        save("idle") { panel.debugSnapshot(to: $0) }
-        panel.setSetupHint("Add your OpenRouter API key in Freefall Settings (menu bar icon → Settings).")
-        panel.agentTaskStarted("open YouTube and play a video")
-        panel.agentPhaseChanged(.acting)
-        panel.agentActivity("Click #15")
-        panel.setModel("openrouter/deepseek/deepseek-v4.1-flash")
-        await pause(0.8)
-        save("details") { panel.debugSnapshot(to: $0) }
-        // The state from a failed OpenCode task: the instruction, then an error that must be readable.
-        panel.setSetupHint(nil)
-        panel.agentTaskStarted("open Safari and search for the weather")
-        panel.agentError("OpenCode's free usage limit is reached for now. Try again later, pick another provider in Freefall Settings, or subscribe to OpenCode Go.")
-        panel.agentPhaseChanged(.error("limit"))
-        panel.agentActivity(nil)
-        panel.setModel("opencode/deepseek-v4.1-flash-free")
-        await pause(0.8)
-        save("error") { panel.debugSnapshot(to: $0) }
-        // A long conversation: grows to its limit, then scrolls with the newest message visible.
-        panel.agentTaskStarted("find the cheapest flight to Lisbon next Friday and show me the options")
-        for index in 1...8 {
-            panel.agentSaid("Step \(index): looked at the results page and compared the prices of the first few flights listed there.")
+        let settle = 0.7
+        for (appearanceName, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            NSApp.appearance = NSAppearance(named: appearance)
+            func shot(_ state: String) { save("\(state)-\(appearanceName)") { panel.debugSnapshot(to: $0) } }
+
+            panel.debugReset()
+            panel.setModel(settings.model)
+            panel.show()
+            panel.resignKeyFocus()
+            await pause(settle)
+            shot("resting")
+
+            panel.focusInput()
+            await pause(settle)
+            shot("typing-empty")
+
+            panel.debugSetInput("open my calendar and find a free hour")
+            await pause(settle)
+            shot("typing-draft")
+            // A draft keeps the typing layout after focus leaves.
+            panel.resignKeyFocus()
+            await pause(settle)
+            shot("typing-draft-unfocused")
+            panel.focusInput()
+
+            panel.debugSetInput("")
+            panel.setSetupHint("Claude Code isn't signed in. Run `claude` in Terminal once and sign in there.")
+            await pause(settle)
+            shot("typing-hint")
+            panel.setSetupHint(nil)
+
+            panel.setListening(true)
+            for index in 0..<20 { panel.setVoiceLevel(Float(0.2 + 0.6 * Double(index) / 19)) }
+            panel.setLiveTranscript("open my calendar and")
+            await pause(settle)
+            shot("listening")
+            panel.setListening(false)
+            panel.setLiveTranscript(nil)
+
+            panel.resignKeyFocus()
+            panel.voiceCommitted("open my calendar and add lunch with Sam on Friday")
+            await pause(settle)
+            shot("transcribing")
+
+            panel.agentTaskStarted("open Messages and tell Alex I'll be there at 6")
+            panel.agentPhaseChanged(.acting)
+            panel.agentActivity("Click #12 “Send”")
+            await pause(settle)
+            shot("working")
+
+            panel.agentActivity(nil)
+            panel.agentPhaseChanged(.thinking)
+            await pause(settle)
+            shot("working-thinking")
+
+            panel.agentPhaseChanged(.acting)
+            panel.agentActivity("Type #8 “See you at 6”")
+            panel.focusInput()
+            await pause(settle)
+            shot("steering")
+            panel.resignKeyFocus()
+
+            panel.agentSaid("I found your conversation with Alex in Messages and I'm typing your reply now. I'll ask before sending it.")
+            await pause(settle)
+            shot("working-reply")
+
+            panel.agentPhaseChanged(.paused)
+            await pause(settle)
+            shot("paused")
+
+            panel.agentPhaseChanged(.confirming)
+            let confirmation = Task { await self.panel.agentConfirm("Send “See you at 6” to Alex in Messages?") }
+            await pause(settle)
+            shot("confirm")
+            panel.focusInput()
+            await pause(settle)
+            shot("confirm-key")
+            panel.debugDeclineConfirmation()
+            print("confirm answered: \(await confirmation.value)")
+            panel.resignKeyFocus()
+
+            // The state from a failed OpenCode task: the instruction, then an error that must be readable.
+            panel.agentTaskStarted("open Safari and search for the weather")
+            panel.setModel("opencode/deepseek-v4.1-flash-free")
+            panel.agentError("OpenCode's free usage limit is reached for now. Try again later, pick another provider in Freefall Settings, or subscribe to OpenCode Go.")
+            panel.agentPhaseChanged(.error("limit"))
+            await pause(settle)
+            shot("error")
+            // Focused: the field takes the top row and the red glyph stays in the glyph column.
+            panel.focusInput()
+            await pause(settle)
+            shot("error-key")
+            panel.resignKeyFocus()
+
+            panel.debugReset()
+            panel.agentError("The shortcut ⌃⌥Space is used by another app. Pick another one in Settings.")
+            await pause(settle)
+            shot("error-idle")
+
+            panel.debugReset()
+            panel.agentTaskStarted("what's the weather in Lisbon this weekend?")
+            panel.agentPhaseChanged(.thinking)
+            panel.agentSaid("Sunny on Saturday, around 24°C. Sunday turns cloudy in the afternoon, with a chance of light rain in the evening.")
+            panel.agentMetrics(TurnMetrics(firstTokenMs: 640, firstActionMs: 1240, turnMs: 3100))
+            panel.agentPhaseChanged(.idle)
+            await pause(settle)
+            shot("finished")
+
+            panel.agentTaskStarted("clean up my desktop")
+            panel.agentPhaseChanged(.acting)
+            panel.noteStopRequested()
+            panel.agentPhaseChanged(.idle)
+            await pause(settle)
+            shot("stopped")
+
+            // A long conversation: grows to its limit, then scrolls with the newest message visible.
+            panel.agentTaskStarted("find the cheapest flight to Lisbon next Friday and show me the options")
+            panel.agentPhaseChanged(.thinking)
+            panel.agentSaid("Opening Google Flights and searching for flights to Lisbon on Friday.")
+            panel.agentSaid("The cheapest is TAP at €142, leaving 07:05 with one stop in Porto.")
+            panel.voiceCommitted("only direct flights please")
+            panel.agentSaid("Filtering to nonstop flights now.")
+            panel.agentSaid("Nonstop options: easyJet €168 at 09:40, TAP €189 at 13:15 and Ryanair €174 at 18:50.")
+            panel.agentSaid("The easyJet flight is the cheapest nonstop. Its fare includes one small bag only.")
+            panel.agentSaid("I left the results open in Safari, sorted by price.")
+            panel.agentPhaseChanged(.idle)
+            panel.focusInput()
+            await pause(settle)
+            shot("conversation")
+
+            panel.debugReset()
+            panel.resignKeyFocus()
+            panel.agentTaskStarted("open Messages and tell Alex I'll be there at 6")
+            panel.agentPhaseChanged(.acting)
+            panel.agentActivity("Click #12 “Send”")
+            await pause(0.3)
+            panel.debugSetHovered(true)
+            await pause(settle)
+            shot("hover")
+            panel.debugSetHovered(false)
+
+            panel.debugReset()
+            panel.resignKeyFocus()
+            await pause(settle)
+            panel.debugSetAnchor(.leading)
+            await pause(settle)
+            shot("anchored-leading")
+            panel.debugSetAnchor(.trailing)
+            await pause(settle)
+            shot("anchored-trailing")
+            panel.debugReset()
+            panel.hide()
+            await pause(0.3)
+
+            // A note and a circle as the overlay draws them, rendered offscreen (nothing goes on screen).
+            let note = ResolvedAnnotation(kind: .note, rect: CGRect(x: 420, y: 300, width: 120, height: 36), points: [],
+                                          label: "This is the Send button. Click it when you're ready, or ask me to send it for you.",
+                                          color: nil)
+            let circle = ResolvedAnnotation(kind: .circle, rect: CGRect(x: 420, y: 300, width: 120, height: 36), points: [],
+                                            label: nil, color: nil)
+            save("overlay-note-\(appearanceName)") { url in
+                OverlayDrawing.debugRender([note, circle], over: appearanceName == "dark" ? .darkGray : .lightGray, to: url)
+            }
         }
-        panel.agentPhaseChanged(.thinking)
-        await pause(0.8)
-        save("conversation") { panel.debugSnapshot(to: $0) }
-        panel.hide()
+        NSApp.appearance = nil
 
         let suite = "app.freefall.snapshot"
         guard let defaults = UserDefaults(suiteName: suite) else { exit(1) }
@@ -666,7 +816,7 @@ extension AppDelegate: PanelDelegate {
     }
 
     func panelRequestedStop() {
-        agent.stop()
+        stopTask()
     }
 
     func panelToggledVoice() {

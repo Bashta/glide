@@ -14,10 +14,11 @@ struct OverlayAnnotationPlan {
         case fill(CGPath, fillAlpha: CGFloat, strokeWidth: CGFloat)
         /// A small single-line label in a capsule.
         case pill(String, frame: CGRect)
-        /// A wrapped text bubble (dark rounded rect, white text).
+        /// A wrapped text bubble (rounded rect that follows light / dark appearance).
         case bubble(String, frame: CGRect)
     }
 
+    var kind: Annotation.Kind = .note
     var elements: [Element]
     var color: NSColor
     /// Everything drawn, in Quartz global points (used to pick which screens show it).
@@ -111,7 +112,42 @@ enum OverlayDrawing {
             }
         }
         guard !bounds.isNull else { return nil }
-        return OverlayAnnotationPlan(elements: elements, color: color, bounds: bounds)
+        return OverlayAnnotationPlan(kind: annotation.kind, elements: elements, color: color, bounds: bounds)
+    }
+
+    // MARK: - Hit testing
+
+    /// Whether `point` (Quartz) is on the drawing: bubbles and pills by frame, circles, boxes and
+    /// highlights by their bounds (with 8 pt of slack), arrows and paths along the stroke (18 pt wide).
+    static func hitTest(_ plan: OverlayAnnotationPlan, _ point: CGPoint) -> Bool {
+        for element in plan.elements {
+            switch element {
+            case let .pill(_, frame), let .bubble(_, frame):
+                if frame.contains(point) { return true }
+            case let .stroke(path, _, _), let .fill(path, _, _):
+                switch plan.kind {
+                case .arrow, .path:
+                    let band = path.copy(strokingWithWidth: 18, lineCap: .round, lineJoin: .round, miterLimit: 10)
+                    if band.contains(point) { return true }
+                case .circle, .box, .highlight, .note:
+                    if path.boundingBoxOfPath.insetBy(dx: -8, dy: -8).contains(point) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Where the remove button sits (Quartz center): the drawing's upper-left corner, kept 4 pt inside the
+    /// visible frame with room for the 22 pt button.
+    static func dismissAnchor(for plan: OverlayAnnotationPlan, visibleFrame: CGRect) -> CGPoint {
+        let half: CGFloat = 11
+        let inset: CGFloat = 4
+        var point = CGPoint(x: plan.bounds.minX + 2, y: plan.bounds.minY + 2)
+        let minX = visibleFrame.minX + inset + half, maxX = visibleFrame.maxX - inset - half
+        let minY = visibleFrame.minY + inset + half, maxY = visibleFrame.maxY - inset - half
+        if minX <= maxX { point.x = min(max(point.x, minX), maxX) }
+        if minY <= maxY { point.y = min(max(point.y, minY), maxY) }
+        return point
     }
 
     /// An arrow approaching the rect's center from the first direction with room on screen;
@@ -215,14 +251,24 @@ enum OverlayDrawing {
     }
 
     private static func noteSize(for text: String) -> CGSize {
-        let textSize = measure(text, font: noteFont, maxWidth: noteMaxWidth - notePadding.width * 2)
+        let textSize = measure(text, font: noteFont, maxWidth: noteMaxWidth - notePadding.width * 2,
+                               paragraph: noteParagraph)
         let maxHeight = max(80, mainVisibleFrame().height * 0.6)
         return CGSize(width: textSize.width + notePadding.width * 2,
                       height: min(textSize.height + notePadding.height * 2, maxHeight))
     }
 
-    private static func measure(_ text: String, font: NSFont, maxWidth: CGFloat) -> CGSize {
-        let rect = NSAttributedString(string: text, attributes: [.font: font]).boundingRect(
+    /// Notes read with a little air between lines.
+    private static let noteParagraph: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 3
+        return style
+    }()
+
+    private static func measure(_ text: String, font: NSFont, maxWidth: CGFloat, paragraph: NSParagraphStyle? = nil) -> CGSize {
+        var attributes: [NSAttributedString.Key: Any] = [.font: font]
+        if let paragraph { attributes[.paragraphStyle] = paragraph }
+        let rect = NSAttributedString(string: text, attributes: attributes).boundingRect(
             with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading])
         // CATextLayer lays out slightly wider than NSString measuring; leave a little slack.
@@ -342,28 +388,85 @@ enum OverlayDrawing {
         return pill
     }
 
+    /// A note: a quiet rounded card in the system's light or dark look, with a soft shadow. The shadow is on
+    /// an outer unclipped layer; the fill, hairline and text on an inner clipped one.
     private static func bubbleLayer(text: String, frame: CGRect, color: NSColor, scale: CGFloat) -> CALayer {
+        let radius: CGFloat = 12
+        var fill = NSColor.white, ink = NSColor.black, hairline = NSColor.black
+        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = NSApp.effectiveAppearance.uiIsDark
+            fill = dark ? NSColor(white: 0.11, alpha: 0.92) : NSColor(white: 0.97, alpha: 0.95)
+            ink = dark ? .white : NSColor(white: 0, alpha: 0.85)
+            hairline = dark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.10)
+        }
+        let outer = CALayer()
+        outer.frame = frame
+        outer.shadowColor = NSColor.black.cgColor
+        outer.shadowOpacity = 0.22
+        outer.shadowRadius = 12
+        // The overlay's container is flipped (y down): a positive offset drops the shadow below.
+        outer.shadowOffset = CGSize(width: 0, height: 4)
+        outer.shadowPath = CGPath(roundedRect: frame.size.rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
         let bubble = CALayer()
-        bubble.frame = frame
-        bubble.backgroundColor = NSColor(white: 0.08, alpha: 0.92).cgColor
-        bubble.cornerRadius = 10
-        bubble.borderColor = color.withAlphaComponent(0.85).cgColor
-        bubble.borderWidth = 1.5
+        bubble.frame = frame.size.rect
+        bubble.backgroundColor = fill.cgColor
+        bubble.cornerRadius = radius
+        bubble.cornerCurve = .continuous
+        bubble.borderColor = hairline.cgColor
+        bubble.borderWidth = 0.5
         bubble.masksToBounds = true
-        let label = textLayer(text, font: noteFont, color: .white, wrapped: true, scale: scale)
+        let label = textLayer(text, font: noteFont, color: ink, wrapped: true, scale: scale, paragraph: noteParagraph)
         label.frame = frame.size.rect.insetBy(dx: notePadding.width, dy: notePadding.height)
         bubble.addSublayer(label)
-        return bubble
+        outer.addSublayer(bubble)
+        return outer
     }
 
-    static func textLayer(_ text: String, font: NSFont, color: NSColor, wrapped: Bool, scale: CGFloat) -> CATextLayer {
+    static func textLayer(_ text: String, font: NSFont, color: NSColor, wrapped: Bool, scale: CGFloat,
+                          paragraph: NSParagraphStyle? = nil) -> CATextLayer {
         let layer = CATextLayer()
-        layer.string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+        var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        if let paragraph { attributes[.paragraphStyle] = paragraph }
+        layer.string = NSAttributedString(string: text, attributes: attributes)
         layer.isWrapped = wrapped
         layer.truncationMode = .end
         layer.contentsScale = scale
         layer.alignmentMode = .left
         return layer
+    }
+
+    /// Debug (`--panel-snapshot`): renders annotations offscreen, the way the overlay builds them, to a PNG.
+    static func debugRender(_ annotations: [ResolvedAnnotation], over background: NSColor, to url: URL) -> String {
+        let plans = annotations.compactMap(plan(for:))
+        guard !plans.isEmpty else { return "nothing to draw" }
+        let canvas = plans.reduce(CGRect.null) { $0.union($1.bounds) }.insetBy(dx: -32, dy: -32).integral
+        let scale: CGFloat = 2
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(canvas.width * scale),
+                                         pixelsHigh: Int(canvas.height * scale), bitsPerSample: 8, samplesPerPixel: 4,
+                                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
+                                         bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: rep) else { return "no bitmap" }
+        // Same structure as an overlay window: unflipped root, flipped child, container in Quartz coordinates.
+        let root = CALayer()
+        root.frame = CGRect(origin: .zero, size: canvas.size)
+        root.backgroundColor = background.cgColor
+        let flipped = CALayer()
+        flipped.isGeometryFlipped = true
+        flipped.frame = root.bounds
+        root.addSublayer(flipped)
+        let container = CALayer()
+        container.bounds = canvas
+        container.position = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+        flipped.addSublayer(container)
+        for plan in plans { container.addSublayer(makeLayer(for: plan, scale: scale, animated: false)) }
+        let cg = context.cgContext
+        cg.scaleBy(x: scale, y: scale)
+        root.render(in: cg)
+        guard let png = rep.representation(using: .png, properties: [:]), (try? png.write(to: url)) != nil else {
+            return "could not write \(url.path)"
+        }
+        return "canvas \(canvas)"
     }
 
     /// Black or white, whichever contrasts more with `background` (WCAG relative luminance).

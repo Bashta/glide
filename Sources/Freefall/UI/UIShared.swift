@@ -11,6 +11,11 @@ extension Color {
     static let uiAccent = Color(nsColor: Brand.accent)
 }
 
+extension NSAppearance {
+    /// Whether this appearance is a dark one (for colors that differ between light and dark).
+    var uiIsDark: Bool { bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
+}
+
 // MARK: - Editing shortcuts
 
 /// Cut/copy/paste/select-all/undo for windows of an accessory app, which may have no Edit
