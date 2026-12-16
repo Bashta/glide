@@ -72,6 +72,8 @@ final class ModelSessionRouter: ClaudeSessioning {
 
     func shutdown() { active?.shutdown() }
 
+    var keepsEarlierScreens: Bool { active?.keepsEarlierScreens ?? true }
+
     /// Opens (or keeps open) the API connection so the next instruction skips the TLS handshake.
     /// Cheap and rate-limited; does nothing for Claude Code, which keeps its own warm process.
     func warmUp() {

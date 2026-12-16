@@ -86,7 +86,9 @@ final class PerceptionScreenCapture {
 
     /// A JPEG of `displayID` at exactly `canvas.size`, reflecting the screen no earlier than
     /// `notBefore` (a `DispatchTime` uptime in nanoseconds). Nil if capture fails.
-    func jpeg(displayID: CGDirectDisplayID, canvas: Canvas, notBefore: UInt64) async -> Data? {
+    /// - Parameter crop: The part of the picture to keep, in `canvas` pixels (top-left origin), for a canvas
+    ///   cropped to the front window (`WindowCrop`). The stream keeps capturing the whole display either way.
+    func jpeg(displayID: CGDirectDisplayID, canvas: Canvas, crop: CGRect? = nil, notBefore: UInt64) async -> Data? {
         let key = Self.key(displayID: displayID, canvas: canvas)
         if isEnabled {
             ensureStream(key)
@@ -98,25 +100,25 @@ final class PerceptionScreenCapture {
                 let encoder = self.encoder
                 let size = canvas.size
                 let data = await Task.detached(priority: .userInitiated) {
-                    encoder.jpeg(from: frame.buffer, size: size)
+                    encoder.jpeg(from: frame.buffer, size: size, crop: crop)
                 }.value
                 if let data { return data }
             }
         }
         guard !Task.isCancelled else { return nil }
-        return await captureOnce(key)
+        return await captureOnce(key, crop: crop)
     }
 
     // MARK: - One-shot capture
 
-    private func captureOnce(_ key: StreamKey) async -> Data? {
+    private func captureOnce(_ key: StreamKey, crop: CGRect?) async -> Data? {
         guard let target = await captureTarget(for: key.displayID) else { return nil }
         let filter = SCContentFilter(display: target.display, excludingApplications: target.excludedApps, exceptingWindows: [])
         let configuration = Self.configuration(for: key, streaming: false)
         do {
             let image = PerceptionImageBox(image: try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration))
             let encoder = self.encoder
-            return await Task.detached(priority: .userInitiated) { encoder.jpeg(from: image.image) }.value
+            return await Task.detached(priority: .userInitiated) { encoder.jpeg(from: image.image, crop: crop) }.value
         } catch {
             return nil
         }
@@ -439,13 +441,19 @@ private final class PerceptionStreamOutput: NSObject, SCStreamOutput, SCStreamDe
 
 /// Converts frames to JPEG with one shared CIContext. Thread-safe; used from background tasks.
 final class PerceptionJPEGEncoder: @unchecked Sendable {
-    private static let quality: CGFloat = 0.55
+    static let defaultQuality: CGFloat = 0.55
 
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+    private let quality: CGFloat
 
-    /// Renders a BGRA frame at exactly `size` pixels (scaling if the frame differs) and encodes it.
-    func jpeg(from pixelBuffer: CVPixelBuffer, size: CGSize) -> Data? {
+    init(quality: CGFloat = PerceptionJPEGEncoder.defaultQuality) {
+        self.quality = quality
+    }
+
+    /// Renders a BGRA frame at exactly `size` pixels (scaling if the frame differs) and encodes it, or only
+    /// the `crop` part of that picture (in its pixels, top-left origin) when given.
+    func jpeg(from pixelBuffer: CVPixelBuffer, size: CGSize, crop: CGRect? = nil) -> Data? {
         var image = CIImage(cvPixelBuffer: pixelBuffer)
         let extent = image.extent
         guard extent.width >= 1, extent.height >= 1, size.width >= 1, size.height >= 1 else { return nil }
@@ -453,9 +461,31 @@ final class PerceptionJPEGEncoder: @unchecked Sendable {
             image = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
                 .concatenating(CGAffineTransform(scaleX: size.width / extent.width, y: size.height / extent.height)))
         }
-        guard let cgImage = context.createCGImage(image, from: CGRect(origin: .zero, size: size), format: .RGBA8,
+        var region = CGRect(origin: .zero, size: size)
+        if let crop {
+            // A picture that doesn't match the cropped canvas would put every coordinate off: none instead.
+            guard let cropped = Self.ciRegion(crop: crop, in: size) else { return nil }
+            region = cropped
+        }
+        guard let cgImage = context.createCGImage(image, from: region, format: .RGBA8,
                                                   colorSpace: colorSpace, deferred: false) else { return nil }
         return jpeg(from: cgImage)
+    }
+
+    /// `crop` (top-left origin) as a Core Image rectangle (bottom-left origin) of a picture of `size`, or nil
+    /// when it is not a whole-pixel rectangle inside the picture.
+    static func ciRegion(crop: CGRect, in size: CGSize) -> CGRect? {
+        let inside = CGRect(origin: .zero, size: size).insetBy(dx: -0.5, dy: -0.5).contains(crop)
+        guard inside, crop.width >= 1, crop.height >= 1 else { return nil }
+        return CGRect(x: crop.minX, y: size.height - crop.maxY, width: crop.width, height: crop.height)
+    }
+
+    /// Encodes `image`, or only its `crop` part (in its pixels, top-left origin) when given.
+    func jpeg(from image: CGImage, crop: CGRect?) -> Data? {
+        guard let crop else { return jpeg(from: image) }
+        let size = CGSize(width: image.width, height: image.height)
+        guard Self.ciRegion(crop: crop, in: size) != nil, let part = image.cropping(to: crop) else { return nil }
+        return jpeg(from: part)
     }
 
     func jpeg(from image: CGImage) -> Data? {
@@ -463,7 +493,7 @@ final class PerceptionJPEGEncoder: @unchecked Sendable {
         guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
             return nil
         }
-        let options = [kCGImageDestinationLossyCompressionQuality: Self.quality] as CFDictionary
+        let options = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
         CGImageDestinationAddImage(destination, image, options)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return data as Data

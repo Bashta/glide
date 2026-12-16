@@ -34,6 +34,14 @@ final class PerceptionEngine: Perceiving, ElementResolving {
     /// Observations may overlap; only the most recently started one is published.
     private var issuedObservations = 0
     private var publishedObservation = 0
+    /// Keeps element ids stable from look to look (matched by AX object, else role, label and place).
+    private var idTracker = ElementIDTracker<PerceptionAXIdentity>()
+
+    /// Crop the canvas (and so the screenshot) to the front window when that leaves out a good part of
+    /// the display (`WindowCrop`). `defaults write <bundle id> cropScreenshotsToWindow -bool NO` turns it off.
+    private var cropsToWindow: Bool {
+        UserDefaults.standard.object(forKey: "cropScreenshotsToWindow") as? Bool ?? true
+    }
 
     init(settings: AppSettings) {
         self.settings = settings
@@ -144,7 +152,12 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         }
 
         let display = displayTarget(windowFrame: appState?.windowFrame, cursor: cursor, screens: screens, frames: screenFrames)
-        let canvas = Canvas.fitting(display: display.frame, maxWidth: settings.screenshotWidth)
+        // The whole display, its long edge capped at the screenshot width; or just the front window at the same
+        // scale, when the elements turn out to fit in it (decided after the walk).
+        let displayCanvas = Canvas.fitting(display: display.frame, maxLongEdge: settings.screenshotWidth)
+        let windowCanvas = cropsToWindow ? WindowCrop.canvas(window: appState?.windowFrame, display: displayCanvas) : nil
+        let firstCanvas = windowCanvas ?? displayCanvas
+        var canvas = firstCanvas
 
         let appName = app.flatMap { $0.localizedName ?? $0.bundleIdentifier } ?? "Unknown"
         // A screenshot wanted up front is captured and encoded while the element tree is walked. One that
@@ -155,8 +168,8 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             emptyScreen: ScreenObservation(appName: appName, bundleID: app?.bundleIdentifier, canvas: canvas,
                                            accessibilityAvailable: accessibilityAvailable,
                                            screenRecordingAvailable: screenRecordingAvailable))
-        async let screenshot = screenshotJPEG(wanted: captureAlongside, displayID: display.id, canvas: canvas,
-                                              notBefore: startNanos)
+        async let screenshot = screenshotJPEG(wanted: captureAlongside, displayID: display.id, display: displayCanvas,
+                                              canvas: firstCanvas, notBefore: startNanos)
         var result = PerceptionAXResult()
         if let appState {
             if appState.responsive {
@@ -166,7 +179,20 @@ final class PerceptionEngine: Perceiving, ElementResolving {
                 result.truncated = true
             }
         }
-        let jpeg = await screenshot
+        var jpeg = await screenshot
+
+        let pid = app?.processIdentifier ?? 0
+        let identities = result.elements.map { PerceptionAXIdentity(element: $0.element) }
+        let stable = idTracker.assigning(result.elements.map(\.info), identities: identities, pid: pid)
+        let chosen = WindowCrop.choose(display: displayCanvas, window: windowCanvas, elements: stable.elements)
+        if chosen != canvas {
+            // Something listed lies outside the window (a menu or popover over its edge): the whole display.
+            canvas = chosen
+            if jpeg != nil {
+                jpeg = await screenshotJPEG(wanted: true, displayID: display.id, display: displayCanvas, canvas: canvas,
+                                            notBefore: startNanos)
+            }
+        }
 
         var observation = ScreenObservation(
             appName: appName,
@@ -174,7 +200,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             pid: app?.processIdentifier ?? 0,
             windowTitle: appState?.windowTitle,
             canvas: canvas,
-            elements: result.elements.map(\.info),
+            elements: stable.elements,
             cursor: cursor,
             screenshotJPEG: jpeg,
             runningApps: runningAppNames(target: app),
@@ -187,8 +213,8 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         if !captureAlongside, decision.captureAfterWalk(observation, cancelled: cancel.isCancelled) {
             // Any frame since this pass started matches the tree; the warm stream usually has one already,
             // so this costs about one encode.
-            observation.screenshotJPEG = await screenshotJPEG(wanted: true, displayID: display.id, canvas: canvas,
-                                                              notBefore: startNanos)
+            observation.screenshotJPEG = await screenshotJPEG(wanted: true, displayID: display.id, display: displayCanvas,
+                                                              canvas: canvas, notBefore: startNanos)
         }
         observation.captureMilliseconds = Int((DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000)
 
@@ -196,20 +222,23 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             publishedObservation = sequence
             lastObservation = observation
             currentCanvas = canvas
-            let pid = app?.processIdentifier ?? 0
+            idTracker = stable.tracker
             var resolved: [Int: ResolvedElement] = [:]
             resolved.reserveCapacity(result.elements.count)
-            for element in result.elements {
-                resolved[element.info.id] = ResolvedElement(info: element.info, axElement: element.element, pid: pid)
+            for (info, element) in zip(stable.elements, result.elements) {
+                resolved[info.id] = ResolvedElement(info: info, axElement: element.element, pid: pid)
             }
             resolvedElements = resolved
         }
         return observation
     }
 
-    private func screenshotJPEG(wanted: Bool, displayID: CGDirectDisplayID?, canvas: Canvas, notBefore: UInt64) async -> Data? {
+    /// A screenshot for `canvas`: the display canvas's picture, cut down to the window for a cropped canvas.
+    private func screenshotJPEG(wanted: Bool, displayID: CGDirectDisplayID?, display: Canvas, canvas: Canvas,
+                                notBefore: UInt64) async -> Data? {
         guard wanted, let displayID else { return nil }
-        return await capture.jpeg(displayID: displayID, canvas: canvas, notBefore: notBefore)
+        let crop = canvas.region == .frontWindow ? WindowCrop.cropRect(of: canvas, in: display) : nil
+        return await capture.jpeg(displayID: displayID, canvas: display, crop: crop, notBefore: notBefore)
     }
 
     /// The frontmost app unless it is Glide itself; then the last other app that was active.
@@ -318,6 +347,14 @@ final class PerceptionEngine: Perceiving, ElementResolving {
                                     frames: screens.map(ScreenGeometry.quartzFrame(of:)))
         guard let displayID = display.id else { return }
         capture.prepare(displayID: displayID,
-                        canvas: Canvas.fitting(display: display.frame, maxWidth: settings.screenshotWidth))
+                        canvas: Canvas.fitting(display: display.frame, maxLongEdge: settings.screenshotWidth))
     }
+}
+
+/// An AX element as a dictionary key: the same accessibility object (CFEqual), for keeping ids stable.
+struct PerceptionAXIdentity: Hashable {
+    let element: AXUIElement
+
+    static func == (lhs: PerceptionAXIdentity, rhs: PerceptionAXIdentity) -> Bool { CFEqual(lhs.element, rhs.element) }
+    func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
 }
