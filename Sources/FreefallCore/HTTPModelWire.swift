@@ -976,18 +976,23 @@ enum HTTPModelTransport {
     ///
     /// A rejected optional feature is dropped (a rejected `reasoning_effort` first steps down
     /// `ReasoningEffortLadder`) and the request sent again. A transient failure is sent again as `retry`
-    /// allows, but only while no visible text has been emitted: after that a line may already have run.
+    /// allows, but only while no visible text has been emitted: after that a line may already have run. Nor
+    /// once the reply was reported finished: the session has already ended the turn (an empty reply), and
+    /// a failure reading the last bytes after that must not send a second, billed request.
     /// - Parameter sleep: Waits before a retry (tests record the waits instead).
     static func run(_ initialPlan: HTTPModelRequestPlan, session: URLSession, retry: HTTPRetryPolicy = .standard,
                     sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                     emit: (HTTPStreamEvent) -> Void) async throws {
         var plan = initialPlan
-        var emittedText = false
+        var committed = false
         var retries = 0
         let clock = ContinuousClock()
         let started = clock.now
         func forward(_ event: HTTPStreamEvent) {
-            if case .text = event { emittedText = true }
+            switch event {
+            case .text, .finished: committed = true
+            default: break
+            }
             emit(event)
         }
         while true {
@@ -1003,9 +1008,10 @@ enum HTTPModelTransport {
                     throw HTTPModelFailure.transport(code: error.code.rawValue)
                 }
             } catch let failure as HTTPModelFailure {
-                if !emittedText, let feature = failure.rejectedFeature(in: plan) {
+                if !committed, let feature = failure.rejectedFeature(in: plan) {
                     // Each feature is dropped at most once and the ladder only moves down, so this loop ends.
-                    if feature == .reasoningEffort, let next = ReasoningEffortLadder.next(after: plan.config.reasoningEffort) {
+                    if feature == .reasoningEffort, !failure.rejectsParameterItself,
+                       let next = ReasoningEffortLadder.next(after: plan.config.reasoningEffort) {
                         plan.config.reasoningEffort = next
                         emit(.effortLowered(next))
                     } else {
@@ -1014,7 +1020,7 @@ enum HTTPModelTransport {
                     }
                     continue
                 }
-                guard !emittedText else { throw failure }
+                guard !committed else { throw failure }
                 let decision = retry.decision(for: failure, retryAfter: retryAfter, attempt: retries,
                                               elapsed: started.duration(to: clock.now),
                                               serverIsLocal: plan.config.isLoopbackHost)

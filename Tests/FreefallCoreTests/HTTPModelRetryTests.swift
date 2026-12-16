@@ -137,6 +137,23 @@ final class HTTPModelRetryRuleTests: XCTestCase {
         XCTAssertNil(HTTPRetryPolicy.retryAfter(header: "Wed, 21 Oct 2026 07:28:00 GMT"))
         XCTAssertNil(HTTPRetryPolicy.retryAfter(header: "-1"))
         XCTAssertNil(HTTPRetryPolicy.retryAfter(header: nil))
+        XCTAssertEqual(HTTPRetryPolicy.retryAfter(header: "99999999999999999999"), .seconds(86_400),
+                       "a huge value is capped instead of overflowing")
+        XCTAssertEqual(HTTPRetryPolicy.retryAfter(header: "1e300"), .seconds(86_400))
+    }
+
+    func testParameterLevelRejectionIsToldApartFromARejectedValue() {
+        func failure(_ message: String) -> HTTPModelFailure {
+            .api(status: 400, type: "invalid_request_error", message: message, code: nil)
+        }
+        XCTAssertTrue(failure("Unrecognized request argument supplied: reasoning_effort").rejectsParameterItself)
+        XCTAssertTrue(failure("Unsupported parameter: 'reasoning_effort' is not supported with this model.").rejectsParameterItself)
+        XCTAssertTrue(failure(#"Invalid JSON payload received. Unknown name "reasoning_effort": Cannot find field."#).rejectsParameterItself)
+        XCTAssertTrue(failure("reasoning_effort: Extra inputs are not permitted").rejectsParameterItself)
+        XCTAssertFalse(failure("Budget 0 is invalid. This model only works in thinking mode.").rejectsParameterItself)
+        XCTAssertFalse(failure("Unsupported value: 'minimal'").rejectsParameterItself)
+        XCTAssertFalse(failure("Unsupported value: 'reasoning_effort' does not support 'none' with this model.").rejectsParameterItself)
+        XCTAssertFalse(HTTPModelFailure.truncated.rejectsParameterItself)
     }
 }
 
@@ -284,7 +301,38 @@ final class HTTPModelRetrySessionTests: XCTestCase {
         XCTAssertEqual(server.chatRequests.map { $0.json["reasoning_effort"] as? String }, ["low", nil])
     }
 
+    func testUnknownReasoningParameterIsDroppedWithoutWalkingTheLadder() async throws {
+        useGeminiPro()
+        server.enqueueChat(.json(status: 400, #"[{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"reasoning_effort\": Cannot find field.","status":"INVALID_ARGUMENT"}}]"#),
+                           .sse(OAI.reply(["done"])))
+        let result = try await turn()
+        XCTAssertFalse(result.isError, result.text ?? "")
+        XCTAssertEqual(server.chatRequests.map { $0.json["reasoning_effort"] as? String }, ["none", nil],
+                       "another value of an unknown parameter would be rejected too")
+        XCTAssertNil(defaults.string(forKey: ReasoningEffortStore.key(for: try XCTUnwrap(config))))
+    }
+
     // MARK: Retries
+
+    func testFailureAfterAFinishedEmptyReplyIsNotRetried() async throws {
+        // The session ends the turn on `.finished` (an empty reply fails it), so the transport must not send
+        // the request again if reading the last bytes fails after that. Tested on the transport itself: the
+        // session cancels its producer too, but only once the main actor gets to the event.
+        let emptyReply = SSE.start() + SSE.end()
+        server.enqueueChat(StubResponse(steps: [.data(Data(emptyReply.utf8)), .pause(0.2), .fail(.networkConnectionLost)]),
+                           .sse(SSE.reply(["never sent"])))
+        let plan = HTTPModelRequestPlan(config: try XCTUnwrap(config), messages: [.user([.text("go")])])
+        var seen: [HTTPStreamEvent] = []
+        do {
+            try await HTTPModelTransport.run(plan, session: urlSession, retry: HTTPRetryPolicy(jitter: { 1.0 }),
+                                             sleep: { _ in }) { seen.append($0) }
+            XCTFail("the dropped connection is reported")
+        } catch let failure as HTTPModelFailure {
+            XCTAssertEqual(failure, .transport(code: URLError.networkConnectionLost.rawValue))
+        }
+        XCTAssertTrue(seen.contains(.finished))
+        XCTAssertEqual(server.chatRequests.count, 1, "no second, billed request after the reply finished")
+    }
 
     func testOverloadThenSuccessIsRetriedWithoutDuplicatedText() async throws {
         server.enqueueChat(.json(status: 529, #"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#),

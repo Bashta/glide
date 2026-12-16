@@ -59,6 +59,17 @@ enum HTTPModelFailure: Error, Sendable, Equatable {
         return nil
     }
 
+    /// True when the error says the parameter itself is unknown or unsupported ("Unrecognized request
+    /// argument supplied: reasoning_effort", "Unsupported parameter: 'reasoning_effort'"), not just the value
+    /// sent. Another value of it would be rejected too, so a rejected `reasoning_effort` is dropped at once
+    /// instead of stepping down `ReasoningEffortLadder`.
+    var rejectsParameterItself: Bool {
+        guard case let .api(_, _, message?, _) = self else { return false }
+        let lowered = message.lowercased()
+        return ["unrecognized", "unsupported parameter", "unknown parameter", "unknown field", "unknown name",
+                "extra inputs are not permitted"].contains { lowered.contains($0) }
+    }
+
     /// True when `message` (lowercased) quotes `effort` and it is "none" or "minimal".
     private static func quotesEffort(_ effort: String?, in message: String) -> Bool {
         guard let effort = effort?.lowercased(), effort == "none" || effort == "minimal" else { return false }

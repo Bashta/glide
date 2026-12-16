@@ -77,10 +77,10 @@ struct HTTPRetryPolicy: Sendable {
     }
 
     /// A `Retry-After` header given in seconds (`"2"`, `"1.5"`). HTTP dates are ignored: servers use them
-    /// for long waits, which are never retried anyway.
+    /// for long waits, which are never retried anyway. Capped at a day, so a huge value can't overflow.
     static func retryAfter(header: String?) -> Duration? {
         guard let text = header?.trimmingCharacters(in: .whitespaces), let seconds = Double(text),
               seconds.isFinite, seconds >= 0 else { return nil }
-        return .milliseconds(Int64((seconds * 1000).rounded()))
+        return .milliseconds(Int64((min(seconds, 86_400) * 1000).rounded()))
     }
 }
