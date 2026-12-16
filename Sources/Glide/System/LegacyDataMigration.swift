@@ -51,12 +51,31 @@ enum LegacyDataMigration {
         let new = support.appendingPathComponent(RenameMigration.newSupportFolder, isDirectory: true)
         let action = RenameMigration.folderAction(oldExists: fm.fileExists(atPath: old.path),
                                                   newExists: fm.fileExists(atPath: new.path))
-        guard action == .move else { return }
-        do {
-            try fm.moveItem(at: old, to: new)
-            log.info("Moved the Application Support folder to its new name")
-        } catch {
-            log.error("Couldn't move the Application Support folder: \(error.localizedDescription, privacy: .public)")
+        switch action {
+        case .none:
+            return
+        case .move:
+            do {
+                try fm.moveItem(at: old, to: new)
+                log.info("Moved the Application Support folder to its new name")
+            } catch {
+                log.error("Couldn't move the Application Support folder: \(error.localizedDescription, privacy: .public)")
+            }
+        case .mergeMissing:
+            // The new folder already exists (e.g. `swift run` created its workspace): bring over only what it
+            // lacks, such as AppNotes.json, and never replace an item that is already there.
+            let oldItems = (try? fm.contentsOfDirectory(atPath: old.path)) ?? []
+            let newItems = Set((try? fm.contentsOfDirectory(atPath: new.path)) ?? [])
+            var moved = 0
+            for name in RenameMigration.itemsToMove(old: oldItems, existingNew: newItems) {
+                do {
+                    try fm.moveItem(at: old.appendingPathComponent(name), to: new.appendingPathComponent(name))
+                    moved += 1
+                } catch {
+                    log.error("Couldn't move an Application Support item: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            log.info("Moved \(moved, privacy: .public) Application Support items to the new folder")
         }
     }
 

@@ -37,13 +37,24 @@ public enum RenameMigration {
     public enum FolderAction: Equatable, Sendable {
         /// Move the old folder to the new location.
         case move
-        /// Leave everything where it is: there is no old folder, or the new one already exists.
+        /// Both folders exist (a `swift run` build or an earlier launch already created the new one): move
+        /// only the old items the new folder lacks (`itemsToMove`), leaving the rest of the old folder alone.
+        case mergeMissing
+        /// Leave everything where it is: there is no old folder.
         case none
     }
 
-    /// The old Application Support folder moves only when the new one doesn't exist yet; otherwise both stay.
+    /// The old Application Support folder moves whole when the new one doesn't exist yet; when both exist,
+    /// only the old items missing from the new one move, so nothing under the new name is overwritten.
     public static func folderAction(oldExists: Bool, newExists: Bool) -> FolderAction {
-        oldExists && !newExists ? .move : .none
+        guard oldExists else { return .none }
+        return newExists ? .mergeMissing : .move
+    }
+
+    /// The top-level items of the old folder to move into an existing new one: those it doesn't have yet,
+    /// in a stable order. Hidden files (.DS_Store) stay behind.
+    public static func itemsToMove(old: [String], existingNew: Set<String>) -> [String] {
+        Set(old.filter { !$0.isEmpty && !$0.hasPrefix(".") && !existingNew.contains($0) }).sorted()
     }
 
     /// How a Keychain step ended, and whether it should be tried again at the next launch.

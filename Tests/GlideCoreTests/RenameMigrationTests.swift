@@ -46,9 +46,16 @@ final class RenameMigrationTests: XCTestCase {
 
     func testFolderMovesOnlyWhenTheNewOneIsMissing() {
         XCTAssertEqual(RenameMigration.folderAction(oldExists: true, newExists: false), .move)
-        XCTAssertEqual(RenameMigration.folderAction(oldExists: true, newExists: true), .none)
+        XCTAssertEqual(RenameMigration.folderAction(oldExists: true, newExists: true), .mergeMissing)
         XCTAssertEqual(RenameMigration.folderAction(oldExists: false, newExists: false), .none)
         XCTAssertEqual(RenameMigration.folderAction(oldExists: false, newExists: true), .none)
+    }
+
+    func testMergeMovesOnlyItemsTheNewFolderLacks() {
+        let items = RenameMigration.itemsToMove(old: ["workspace", "AppNotes.json", "OpenCode", ".DS_Store", ""],
+                                                existingNew: ["workspace"])
+        XCTAssertEqual(items, ["AppNotes.json", "OpenCode"])
+        XCTAssertTrue(RenameMigration.itemsToMove(old: ["workspace"], existingNew: ["workspace"]).isEmpty)
     }
 
     func testKeychainFlagIsRecordedUnlessRetrying() {
