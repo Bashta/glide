@@ -122,6 +122,52 @@ struct CommandBarEscapeArming {
     }
 
     mutating func reset() { armedAt = nil }
+
+    /// What one Escape press in the bar does, in order: decline a pending confirmation; while busy, stop on
+    /// the second press within 1 s (the first arms it, and still clears the field or dismisses an error);
+    /// otherwise clear the field, dismiss an error, or hide an idle bar.
+    ///
+    /// A press that arrives while still armed after the task ended belongs to the double press that stopped
+    /// it (the app's own double-Escape monitor sees the same key first and may already have stopped the
+    /// task): it is consumed, so stopping never also hides the bar.
+    mutating func handlePress(at now: TimeInterval, confirming: Bool, busy: Bool, hasInput: Bool,
+                              showsError: Bool) -> CommandBarEscapeResult {
+        var result = CommandBarEscapeResult()
+        if confirming {
+            result.declineConfirmation = true
+            return result
+        }
+        if busy {
+            if press(at: now) {
+                result.stopTask = true
+                return result
+            }
+            result.armStop = true
+        } else if isArmed(at: now) {
+            reset()
+            result.consumedByStop = true
+            return result
+        }
+        if hasInput {
+            result.clearInput = true
+        } else if showsError {
+            result.dismissError = true
+        } else if !busy {
+            result.hide = true
+        }
+        return result
+    }
+}
+
+/// The effects of one Escape press (see `CommandBarEscapeArming.handlePress`).
+struct CommandBarEscapeResult: Equatable {
+    var declineConfirmation = false
+    var stopTask = false
+    var armStop = false
+    var consumedByStop = false
+    var clearInput = false
+    var dismissError = false
+    var hide = false
 }
 
 enum CommandBarTiming {
@@ -231,6 +277,8 @@ final class CommandPanelModel: ObservableObject {
     @Published var hotKeyName = ""
     /// Scale for the show / hide animation.
     @Published var presentScale: CGFloat = 1
+    /// The bar is on screen: looping animations (the acting arc, breathing ember, dots) only run then.
+    @Published var isOnScreen = false
     /// The bar is never wider than the screen allows (visible width minus margins).
     @Published var maxWidth: CGFloat = .greatestFiniteMagnitude
     /// Snapshot mode: an opaque stand-in for the material, which can't be captured offscreen.
@@ -256,6 +304,7 @@ final class CommandPanelModel: ObservableObject {
     var onContentHeightChange: (CGFloat) -> Void = { _ in }
     var onMinimize: () -> Void = {}
     var onRowClicked: () -> Void = {}
+    var onDragStarted: () -> Void = {}
     var onDragEnded: () -> Void = {}
     var onTextEdited: () -> Void = {}
     var onFieldCreated: () -> Void = {}

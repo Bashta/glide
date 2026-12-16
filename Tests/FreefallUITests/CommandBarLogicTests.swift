@@ -127,6 +127,51 @@ final class CommandBarTimingTests: XCTestCase {
         XCTAssertFalse(arming.isArmed(at: 1.5))
     }
 
+    func testEscapeDeclinesAConfirmationFirst() {
+        var arming = CommandBarEscapeArming()
+        let result = arming.handlePress(at: 1, confirming: true, busy: true, hasInput: true, showsError: false)
+        XCTAssertEqual(result, CommandBarEscapeResult(declineConfirmation: true))
+        XCTAssertFalse(arming.isArmed(at: 1.1))
+    }
+
+    func testEscapeWhileBusyArmsThenStopsWithoutHiding() {
+        var arming = CommandBarEscapeArming()
+        XCTAssertEqual(arming.handlePress(at: 1, confirming: false, busy: true, hasInput: true, showsError: false),
+                       CommandBarEscapeResult(armStop: true, clearInput: true))
+        XCTAssertEqual(arming.handlePress(at: 1.5, confirming: false, busy: true, hasInput: false, showsError: false),
+                       CommandBarEscapeResult(stopTask: true))
+    }
+
+    /// The app's double-Escape monitor sees the second press first and stops the task: the bar's own copy
+    /// of that press must not hide the bar (Stop keeps it open).
+    func testSecondPressAfterTheTaskWasStoppedIsConsumed() {
+        var arming = CommandBarEscapeArming()
+        _ = arming.handlePress(at: 1, confirming: false, busy: true, hasInput: false, showsError: false)
+        let result = arming.handlePress(at: 1.4, confirming: false, busy: false, hasInput: false, showsError: false)
+        XCTAssertEqual(result, CommandBarEscapeResult(consumedByStop: true))
+        // The next press is an ordinary one again.
+        XCTAssertEqual(arming.handlePress(at: 1.6, confirming: false, busy: false, hasInput: false, showsError: false),
+                       CommandBarEscapeResult(hide: true))
+    }
+
+    func testEscapeOnAnIdleBarClearsThenDismissesThenHides() {
+        var arming = CommandBarEscapeArming()
+        XCTAssertEqual(arming.handlePress(at: 1, confirming: false, busy: false, hasInput: true, showsError: true),
+                       CommandBarEscapeResult(clearInput: true))
+        // Idle presses never arm: a quick second press acts normally.
+        XCTAssertEqual(arming.handlePress(at: 1.2, confirming: false, busy: false, hasInput: false, showsError: true),
+                       CommandBarEscapeResult(dismissError: true))
+        XCTAssertEqual(arming.handlePress(at: 1.4, confirming: false, busy: false, hasInput: false, showsError: false),
+                       CommandBarEscapeResult(hide: true))
+    }
+
+    func testEscapeWhileBusyNeverHides() {
+        var arming = CommandBarEscapeArming()
+        let result = arming.handlePress(at: 1, confirming: false, busy: true, hasInput: false, showsError: false)
+        XCTAssertEqual(result, CommandBarEscapeResult(armStop: true))
+        XCTAssertFalse(result.hide)
+    }
+
     func testCollapseDelay() {
         XCTAssertEqual(CommandBarTiming.collapseDelay(words: 0), 8)
         XCTAssertEqual(CommandBarTiming.collapseDelay(words: 28), 8)

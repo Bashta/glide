@@ -72,6 +72,7 @@ struct CommandPanelView: View {
         .coordinateSpace(name: CommandBarPointer.space)
         .environmentObject(pointer)
         .environment(\.commandBarDebugBackdrop, model.debugBackdrop)
+        .environment(\.commandBarAnimates, model.isOnScreen)
     }
 }
 
@@ -170,7 +171,8 @@ private struct CommandBarRow<TextColumn: View, Trailing: View>: View {
         }
         .padding(.trailing, trailingPadding)
         .frame(height: height)
-        .background(CommandPanelDragArea(onClick: { model.onRowClicked() }, onDragEnded: { model.onDragEnded() }))
+        .background(CommandPanelDragArea(onClick: { model.onRowClicked() }, onDragStarted: { model.onDragStarted() },
+                                         onDragEnded: { model.onDragEnded() }))
     }
 }
 
@@ -363,6 +365,7 @@ private enum CommandBarGlyphKind: Equatable {
 private struct CommandBarGlyph: View {
     let kind: CommandBarGlyphKind
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.commandBarAnimates) private var animates
 
     var body: some View {
         Group {
@@ -372,7 +375,7 @@ private struct CommandBarGlyph: View {
             case .ember:
                 Circle().fill(Color.uiAccent).frame(width: 7, height: 7)
             case .emberBreathing:
-                if reduceMotion {
+                if reduceMotion || !animates {
                     Circle().fill(Color.uiAccent).frame(width: 7, height: 7)
                 } else {
                     Circle().fill(Color.uiAccent).frame(width: 7, height: 7)
@@ -426,6 +429,7 @@ private struct CommandBarGlyph: View {
 /// Three quarters of a ring, turning once every 0.9 s; a still, faint full ring under Reduce Motion.
 private struct CommandBarArc: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.commandBarAnimates) private var animates
 
     var body: some View {
         if reduceMotion {
@@ -433,7 +437,7 @@ private struct CommandBarArc: View {
                 .stroke(Color.uiAccent.opacity(0.5), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                 .frame(width: 12, height: 12)
         } else {
-            TimelineView(.animation) { context in
+            TimelineView(.animation(minimumInterval: nil, paused: !animates)) { context in
                 let turn = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9
                 Circle()
                     .trim(from: 0, to: 0.75)
@@ -449,6 +453,7 @@ private struct CommandBarArc: View {
 /// text baseline like a real ellipsis and share the words' dimmed tone (never brighter than the text).
 private struct CommandBarEllipsis: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.commandBarAnimates) private var animates
     /// The committed words are primary at 60%; the dots peak at the same tone.
     private static let tone: Double = 0.6
 
@@ -456,7 +461,7 @@ private struct CommandBarEllipsis: View {
         if reduceMotion {
             Text("…").font(.system(size: 15)).foregroundStyle(.primary).opacity(Self.tone)
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animates)) { context in
                 let t = context.date.timeIntervalSinceReferenceDate
                 HStack(spacing: 2.5) {
                     ForEach(0..<3, id: \.self) { index in
@@ -636,12 +641,16 @@ private struct CommandBarElapsed: View {
     let startedAt: Date?
     let escapeArmed: Bool
     let tooltip: String?
+    @Environment(\.commandBarAnimates) private var animates
 
     var body: some View {
         Group {
             if escapeArmed {
                 Text("Esc again to stop")
                     .foregroundStyle(.secondary)
+            } else if let startedAt, !animates {
+                Text(CommandBarTiming.elapsedText(Date().timeIntervalSince(startedAt)))
+                    .foregroundStyle(.tertiary)
             } else if let startedAt {
                 TimelineView(.periodic(from: startedAt, by: 1)) { context in
                     Text(CommandBarTiming.elapsedText(context.date.timeIntervalSince(startedAt)))
@@ -697,6 +706,8 @@ private struct CommandBarModelMenu: View {
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
+            .accessibilityLabel("Model")
+            .accessibilityValue(ModelChoice.named(model.modelID).name)
         }
         .help(ModelChoice.named(model.modelID).detail)
     }
@@ -806,7 +817,8 @@ private struct CommandBarSheet: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(CommandPanelDragArea(onClick: { model.onRowClicked() }, onDragEnded: { model.onDragEnded() }))
+        .background(CommandPanelDragArea(onClick: { model.onRowClicked() }, onDragStarted: { model.onDragStarted() },
+                                         onDragEnded: { model.onDragEnded() }))
     }
 }
 
@@ -1077,11 +1089,21 @@ private struct CommandBarDebugBackdropKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct CommandBarAnimatesKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
 extension EnvironmentValues {
     /// Snapshot mode: an opaque stand-in for the material (behind-window blur and glass can't be captured offscreen).
     var commandBarDebugBackdrop: Bool {
         get { self[CommandBarDebugBackdropKey.self] }
         set { self[CommandBarDebugBackdropKey.self] = newValue }
+    }
+
+    /// False while the bar is off screen: looping animations pause instead of redrawing a hidden window.
+    var commandBarAnimates: Bool {
+        get { self[CommandBarAnimatesKey.self] }
+        set { self[CommandBarAnimatesKey.self] = newValue }
     }
 }
 
@@ -1160,17 +1182,18 @@ private struct CommandBarEffectView: NSViewRepresentable {
 /// Empty space that drags the bar. A click that doesn't move it (3 pt or less) focuses the field instead.
 struct CommandPanelDragArea: NSViewRepresentable {
     var onClick: () -> Void = {}
+    var onDragStarted: () -> Void = {}
     var onDragEnded: () -> Void = {}
 
     func makeNSView(context: Context) -> CommandPanelDragView {
         let view = CommandPanelDragView()
-        view.onClick = onClick
-        view.onDragEnded = onDragEnded
+        updateNSView(view, context: context)
         return view
     }
 
     func updateNSView(_ view: CommandPanelDragView, context: Context) {
         view.onClick = onClick
+        view.onDragStarted = onDragStarted
         view.onDragEnded = onDragEnded
     }
 }
@@ -1178,6 +1201,8 @@ struct CommandPanelDragArea: NSViewRepresentable {
 final class CommandPanelDragView: NSView {
     static let clickThreshold: CGFloat = 3
     var onClick: (() -> Void)?
+    /// Before the drag loop starts (the controller holds layout until the button is released).
+    var onDragStarted: (() -> Void)?
     var onDragEnded: (() -> Void)?
 
     override var mouseDownCanMoveWindow: Bool { false }
@@ -1186,6 +1211,7 @@ final class CommandPanelDragView: NSView {
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
         let origin = window.frame.origin
+        onDragStarted?()
         // Synchronous: returns once the button is released.
         window.performDrag(with: event)
         let moved = hypot(window.frame.origin.x - origin.x, window.frame.origin.y - origin.y)

@@ -29,6 +29,8 @@ final class CommandPanelController: PanelPresenting {
     /// The panel is fading out; it is ordered out when the fade ends unless shown again.
     private var isHiding = false
     private var presentationGeneration = 0
+    /// The user is dragging the bar (a synchronous drag loop): layout waits so the bar isn't yanked back.
+    private var isDragging = false
 
     private var confirmContinuation: CheckedContinuation<Bool, Never>?
     private var confirmToken: UUID?
@@ -123,6 +125,14 @@ final class CommandPanelController: PanelPresenting {
             }
             .store(in: &subscriptions)
 
+        // A display was added, removed or rearranged, or the menu bar / Dock moved: put the bar back at its
+        // anchor on a screen that still exists (it could otherwise stay off screen or under the menu bar).
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.screensChanged() }
+            }
+            .store(in: &subscriptions)
+
         UIActivation.startTracking()
     }
 
@@ -183,8 +193,17 @@ final class CommandPanelController: PanelPresenting {
         model.onContentHeightChange = { [weak self] height in self?.contentHeightChanged(height) }
         // The X only hides the bar: a running task keeps going.
         model.onMinimize = { [weak self] in self?.hide() }
-        model.onRowClicked = { [weak self] in self?.focusInput() }
-        model.onDragEnded = { [weak self] in self?.snapToAnchor() }
+        model.onRowClicked = { [weak self] in
+            guard let self else { return }
+            self.endDrag()
+            self.focusInput()
+        }
+        model.onDragStarted = { [weak self] in self?.isDragging = true }
+        model.onDragEnded = { [weak self] in
+            guard let self else { return }
+            self.isDragging = false
+            self.snapToAnchor()
+        }
         // The field is created with the row that holds it (often just after focusInput asked for it).
         model.onFieldCreated = { [weak self] in
             DispatchQueue.main.async {
@@ -220,12 +239,15 @@ final class CommandPanelController: PanelPresenting {
             panel.alphaValue = 0
         }
         panel.orderFrontRegardless()
+        if !model.isOnScreen { model.isOnScreen = true }
         if isSnapshotMode {
             // Rendered with cacheDisplay: never visible on the desktop, never in the way of a click.
             panel.alphaValue = 0
             panel.ignoresMouseEvents = true
             return
         }
+        // Clicks were off while fading out; keep them off only while the agent's pointer is passing through.
+        panel.ignoresMouseEvents = clickThroughTask != nil
         let reduce = reduceMotion
         if !reduce && !wasOnScreen { model.presentScale = 0.97 }
         NSAnimationContext.runAnimationGroup { context in
@@ -258,6 +280,9 @@ final class CommandPanelController: PanelPresenting {
         model.autoShown = false
         model.isHovered = false
         pointer.location = nil
+        meter.reset()
+        // A click on the fading bar would make it key again (and take the keyboard) just before it goes.
+        if !isSnapshotMode { panel.ignoresMouseEvents = true }
         presentationGeneration += 1
         let generation = presentationGeneration
         let reduce = reduceMotion
@@ -274,6 +299,7 @@ final class CommandPanelController: PanelPresenting {
                 self.panel.alphaValue = 1
                 self.model.presentScale = 1
                 if self.model.panelIsKey { self.model.panelIsKey = false }
+                if self.model.isOnScreen { self.model.isOnScreen = false }
             }
         }
     }
@@ -341,7 +367,8 @@ final class CommandPanelController: PanelPresenting {
     }
 
     func setVoiceLevel(_ level: Float) {
-        guard model.isListening else { return }
+        // ~20 updates a second: none while the bar is minimized (nothing would show them).
+        guard model.isListening, isVisible else { return }
         meter.update(level)
     }
 
@@ -404,8 +431,13 @@ final class CommandPanelController: PanelPresenting {
             activityTask = nil
             pendingActivity = nil
             if model.activity != nil { model.activity = nil }
-            escapeArming.reset()
-            if model.escapeArmed { model.escapeArmed = false }
+            if model.stopRequested {
+                // Stopped by a double Escape the app's monitor saw first: the panel's own second press is
+                // still coming and must not hide the bar. The arming lapses within the second.
+                if model.escapeArmed { model.escapeArmed = false }
+            } else {
+                disarmEscape()
+            }
         }
         guard wasBusy, !phase.isBusy else { return }
         if case .error = phase {
@@ -500,6 +532,7 @@ final class CommandPanelController: PanelPresenting {
         model.outcome = nil
         model.stopRequested = false
         model.errorDismissed = false
+        disarmEscape()
         clearSettlingTranscript()
         model.taskStartedAt = Date()
         // A bar that is on screen when a task starts is the user's (it came back for the last task, then
@@ -573,19 +606,29 @@ final class CommandPanelController: PanelPresenting {
         resignKeyFocus()
     }
 
-    /// Escape: declines a pending confirmation; two presses within 1 s stop a busy task (the first shows
-    /// "Esc again to stop"); clears the field; dismisses an error; on an idle bar, hides it.
+    /// Escape (see `CommandBarEscapeArming.handlePress`): declines a pending confirmation; two presses within
+    /// 1 s stop a busy task (the first shows "Esc again to stop"); clears the field; dismisses an error; on an
+    /// idle bar, hides it.
     private func handleEscape() {
-        if confirmContinuation != nil {
+        let result = escapeArming.handlePress(at: ProcessInfo.processInfo.systemUptime,
+                                              confirming: confirmContinuation != nil,
+                                              busy: model.phase.isBusy,
+                                              hasInput: !model.input.isEmpty,
+                                              showsError: model.surface == .error)
+        if result.declineConfirmation {
             resolveConfirmation(false)
             return
         }
-        if model.phase.isBusy {
-            if escapeArming.press(at: ProcessInfo.processInfo.systemUptime) {
-                disarmEscape()
-                delegate?.panelRequestedStop()
-                return
-            }
+        if result.stopTask {
+            disarmEscape()
+            delegate?.panelRequestedStop()
+            return
+        }
+        if result.consumedByStop {
+            disarmEscape()
+            return
+        }
+        if result.armStop {
             model.escapeArmed = true
             escapeDisarmTask?.cancel()
             escapeDisarmTask = Task { @MainActor [weak self] in
@@ -593,11 +636,11 @@ final class CommandPanelController: PanelPresenting {
                 self?.disarmEscape()
             }
         }
-        if !model.input.isEmpty {
+        if result.clearInput {
             model.input = ""
-        } else if model.surface == .error {
+        } else if result.dismissError {
             model.errorDismissed = true
-        } else if !model.phase.isBusy {
+        } else if result.hide {
             hide()
         }
     }
@@ -660,7 +703,7 @@ final class CommandPanelController: PanelPresenting {
             do { try await Task.sleep(for: .seconds(hold)) } catch { return }
             guard let self else { return }
             self.clickThroughTask = nil
-            self.panel.ignoresMouseEvents = false
+            if !self.isHiding { self.panel.ignoresMouseEvents = false }
         }
     }
 
@@ -688,7 +731,8 @@ final class CommandPanelController: PanelPresenting {
 
     /// Grows the window at once (the content animates inside it); shrinks it once the content has settled.
     private func layoutWindow() {
-        guard panel.isVisible else { return }
+        // Mid-drag the frame belongs to the user; the drop lays the bar out (snapToAnchor or endDrag).
+        guard panel.isVisible, !isDragging else { return }
         let target = targetFrame()
         shrinkTask?.cancel()
         shrinkTask = nil
@@ -706,7 +750,7 @@ final class CommandPanelController: PanelPresenting {
         let settle = reduceMotion ? 0.05 : CommandBarTiming.shrinkDelay
         shrinkTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(settle)) } catch { return }
-            guard let self, self.panel.isVisible else { return }
+            guard let self, self.panel.isVisible, !self.isDragging else { return }
             self.shrinkTask = nil
             let settled = self.targetFrame()
             if settled.equalTo(self.panel.frame) {
@@ -742,6 +786,27 @@ final class CommandPanelController: PanelPresenting {
     private func applyFrame(_ frame: NSRect) {
         panel.setFrame(frame, display: true)
         panel.invalidateShadow()
+    }
+
+    /// A press on the bar that didn't move it: lay out whatever changed while the button was down.
+    private func endDrag() {
+        guard isDragging else { return }
+        isDragging = false
+        scheduleLayout()
+    }
+
+    /// The screen configuration changed: re-anchor on the bar's screen, or on the pointer's if it is gone.
+    private func screensChanged() {
+        guard panel.isVisible, !isSnapshotMode else { return }
+        if let screen = layoutScreen, !NSScreen.screens.contains(screen) { layoutScreen = nil }
+        if layoutScreen == nil {
+            let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+            layoutScreen = NSScreen.screens.first { $0.frame.contains(center) } ?? Self.screenWithMouse()
+        }
+        shrinkTask?.cancel()
+        shrinkTask = nil
+        guard !isDragging else { return }
+        applyFrame(targetFrame())
     }
 
     /// After a drag: the screen under the bar's center, and the third of it the bar was dropped in.
