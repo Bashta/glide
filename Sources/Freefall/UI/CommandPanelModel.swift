@@ -2,6 +2,194 @@ import AppKit
 import SwiftUI
 import FreefallCore
 
+// MARK: - Surfaces, anchors and timing (pure logic, unit-tested)
+
+/// Where the bar sits along the top of the screen. It grows away from its anchor, always downward.
+enum CommandBarAnchor: String, CaseIterable {
+    case leading, center, trailing
+
+    /// The bar's top edge sits this far below the top of the visible frame.
+    static let topInset: CGFloat = 8
+    /// Leading and trailing bars sit this far from the side of the visible frame.
+    static let sideInset: CGFloat = 12
+
+    /// How the content is aligned inside the (possibly larger, mid-animation) window.
+    var alignment: Alignment {
+        switch self {
+        case .leading: return .topLeading
+        case .center: return .top
+        case .trailing: return .topTrailing
+        }
+    }
+
+    var horizontalAlignment: HorizontalAlignment {
+        switch self {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
+    /// The point the show / hide scale effect is anchored at (the top edge, on the anchor's side).
+    var unitPoint: UnitPoint {
+        switch self {
+        case .leading: return .topLeading
+        case .center: return .top
+        case .trailing: return .topTrailing
+        }
+    }
+
+    /// The window frame (Cocoa coordinates) for a bar of `size` in `visible`.
+    func frame(size: CGSize, in visible: CGRect) -> CGRect {
+        let top = visible.maxY - Self.topInset
+        let x: CGFloat
+        switch self {
+        case .leading: x = visible.minX + Self.sideInset
+        case .center: x = (visible.midX - size.width / 2).rounded()
+        case .trailing: x = visible.maxX - Self.sideInset - size.width
+        }
+        return CGRect(x: x, y: top - size.height, width: size.width, height: size.height)
+    }
+
+    /// The anchor for a bar dropped with its center at `midX`: whichever third of `visible` holds it.
+    static func nearest(midX: CGFloat, in visible: CGRect) -> CommandBarAnchor {
+        guard visible.width > 0 else { return .center }
+        let third = visible.width / 3
+        if midX < visible.minX + third { return .leading }
+        if midX >= visible.maxX - third { return .trailing }
+        return .center
+    }
+}
+
+/// What the bar is showing. Computed from the model's state with a fixed precedence.
+enum CommandBarSurface: Equatable {
+    case resting, typing, listening, transcribing, working, steering, confirming, error, finished, conversation
+
+    static let restingWidth: CGFloat = 220
+    static let expandedWidth: CGFloat = 520
+
+    var width: CGFloat { self == .resting ? Self.restingWidth : Self.expandedWidth }
+
+    struct Inputs: Equatable {
+        var confirming = false
+        var listening = false
+        var settling = false
+        var busy = false
+        var panelIsKey = false
+        var hasInput = false
+        var newestIsError = false
+        var errorDismissed = false
+        var messageCount = 0
+        var hasOutcome = false
+    }
+
+    static func resolve(_ s: Inputs) -> CommandBarSurface {
+        if s.confirming { return .confirming }
+        if s.listening { return s.busy ? .steering : .listening }
+        if s.settling { return .transcribing }
+        if s.busy { return (s.panelIsKey || s.hasInput) ? .steering : .working }
+        if s.newestIsError && !s.errorDismissed { return .error }
+        if s.panelIsKey { return s.messageCount > 1 ? .conversation : .typing }
+        if s.hasOutcome { return .finished }
+        if s.hasInput { return .typing }
+        return .resting
+    }
+}
+
+/// How a task that ended without an error ended.
+enum CommandBarOutcome: Equatable {
+    case done, stopped
+}
+
+/// Two Escape presses within a second stop a busy task; the first one arms it.
+struct CommandBarEscapeArming {
+    static let window: TimeInterval = 1
+    private(set) var armedAt: TimeInterval?
+
+    /// Records a press at `now` (seconds). Returns true when it completes a double press.
+    mutating func press(at now: TimeInterval) -> Bool {
+        if let armedAt, now - armedAt < Self.window, now >= armedAt {
+            self.armedAt = nil
+            return true
+        }
+        armedAt = now
+        return false
+    }
+
+    func isArmed(at now: TimeInterval) -> Bool {
+        guard let armedAt else { return false }
+        return now - armedAt < Self.window && now >= armedAt
+    }
+
+    mutating func reset() { armedAt = nil }
+}
+
+enum CommandBarTiming {
+    /// How long the Finished state stays before collapsing: at least 8 s, about 3.5 words a second, at most 30 s.
+    static func collapseDelay(words: Int) -> TimeInterval {
+        min(30, max(8, Double(words) / 3.5))
+    }
+
+    /// Activity headlines change at most this often.
+    static let headlineMinInterval: TimeInterval = 0.25
+    /// Hover needs the pointer to rest this long before the minimize X appears.
+    static let hoverDwell: TimeInterval = 0.15
+    /// Hover is ignored this long after the agent's pointer starts moving.
+    static let hoverSuppression: TimeInterval = 0.6
+    /// The window shrinks this long after the content, once the spring has settled.
+    static let shrinkDelay: TimeInterval = 0.36
+    /// A committed voice transcript shows this long at most before the task picks it up.
+    static let settleTimeout: TimeInterval = 3
+
+    static func wordCount(_ text: String?) -> Int {
+        guard let text else { return 0 }
+        return text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+    }
+
+    /// "m:ss" for an elapsed time.
+    static func elapsedText(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+/// Window sizing: grow at once, shrink once the content animation has settled.
+enum CommandBarLayout {
+    /// The size to apply right away (the union of current and target when either grows), and whether the
+    /// exact target still has to be applied later.
+    static func plan(current: CGSize, target: CGSize) -> (immediate: CGSize, needsDeferred: Bool) {
+        let grows = target.width > current.width + 0.5 || target.height > current.height + 0.5
+        let immediate = grows
+            ? CGSize(width: max(current.width, target.width), height: max(current.height, target.height))
+            : current
+        let needsDeferred = abs(immediate.width - target.width) > 0.5 || abs(immediate.height - target.height) > 0.5
+        return (immediate, needsDeferred)
+    }
+}
+
+/// The voice waveform: 13 bars mirrored around the center bar.
+enum CommandBarWaveform {
+    static let barCount = 13
+    static let center = 6
+    static let historyLength = 7
+
+    /// Bar heights (4…20 pt) for meter `history` (newest first).
+    static func heights(history: [CGFloat]) -> [CGFloat] {
+        (0..<barCount).map { index in
+            let distance = abs(index - center)
+            let sample = distance < history.count ? history[distance] : 0
+            let d = CGFloat(distance) / CGFloat(center)
+            return 4 + 16 * min(1, max(0, sample) * (1 - 0.5 * d * d))
+        }
+    }
+}
+
+extension CommandBarAnchor {
+    static let defaultsKey = "CommandBarAnchor"
+}
+
+// MARK: - Model
+
 /// State behind the command panel's SwiftUI content. Owned and driven by `CommandPanelController`.
 @MainActor
 final class CommandPanelModel: ObservableObject {
@@ -10,21 +198,50 @@ final class CommandPanelModel: ObservableObject {
         let id = UUID()
         let role: Role
         let text: String
+        /// A follow-up instruction sent while the task was running.
+        var isSteer = false
     }
 
-    @Published var input = ""
-    @Published var phase: AgentPhase = .idle
-    @Published var isListening = false
+    @Published var input = "" { didSet { refreshSurface() } }
+    @Published var phase: AgentPhase = .idle { didSet { refreshSurface() } }
+    @Published var isListening = false { didSet { refreshSurface() } }
     @Published var liveTranscript: String?
-    @Published private(set) var messages: [Message] = []
+    @Published private(set) var messages: [Message] = [] { didSet { refreshSurface() } }
     @Published var activity: String?
     /// The pending confirmation question, if any.
-    @Published var confirmation: String?
+    @Published var confirmation: String? { didSet { refreshSurface() } }
     /// The panel has keyboard focus, so Return / Escape reach it (the confirm card shows those keys only then).
-    @Published var panelIsKey = false
+    @Published var panelIsKey = false { didSet { refreshSurface() } }
     @Published var metrics: TurnMetrics?
     @Published var setupHint: String?
     @Published var modelID: String
+
+    /// The pointer has rested on the bar (minimize X shows in the glyph column).
+    @Published var isHovered = false
+    /// Words just committed by voice while idle, shown dimmed until the task picks them up.
+    @Published var settlingTranscript: String? { didSet { refreshSurface() } }
+    /// How the last task ended (Finished state); nil once it collapses.
+    @Published var outcome: CommandBarOutcome? { didSet { refreshSurface() } }
+    @Published var anchor: CommandBarAnchor = .center
+    /// One Escape was pressed while busy; a second within 1 s stops.
+    @Published var escapeArmed = false
+    /// The newest error was dismissed (typing, Try Again, Esc).
+    @Published var errorDismissed = false { didSet { refreshSurface() } }
+    @Published var taskStartedAt: Date?
+    @Published var hotKeyName = ""
+    /// Scale for the show / hide animation.
+    @Published var presentScale: CGFloat = 1
+    /// The bar is never wider than the screen allows (visible width minus margins).
+    @Published var maxWidth: CGFloat = .greatestFiniteMagnitude
+    /// Snapshot mode: an opaque stand-in for the material, which can't be captured offscreen.
+    @Published var debugBackdrop = false
+
+    @Published private(set) var surface: CommandBarSurface = .resting
+
+    /// A stop was requested during the current task (it ends as Stopped, not Done).
+    var stopRequested = false
+    /// The bar appeared by itself while minimized; it hides again when Finished collapses.
+    var autoShown = false
 
     /// Callbacks wired by the controller (all invoked on the main actor).
     var onReturn: () -> Void = {}
@@ -37,6 +254,11 @@ final class CommandPanelModel: ObservableObject {
     var onConfirm: (Bool) -> Void = { _ in }
     var onRetry: () -> Void = {}
     var onContentHeightChange: (CGFloat) -> Void = { _ in }
+    var onMinimize: () -> Void = {}
+    var onRowClicked: () -> Void = {}
+    var onDragEnded: () -> Void = {}
+    var onTextEdited: () -> Void = {}
+    var onFieldCreated: () -> Void = {}
 
     /// The live text field, so the controller can focus it.
     weak var textField: NSTextField?
@@ -48,13 +270,14 @@ final class CommandPanelModel: ObservableObject {
         self.modelID = modelID
     }
 
-    func append(_ role: Message.Role, _ text: String) {
+    func append(_ role: Message.Role, _ text: String, isSteer: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        messages.append(Message(role: role, text: trimmed))
+        messages.append(Message(role: role, text: trimmed, isSteer: isSteer))
         if messages.count > Self.messageLimit {
             messages.removeFirst(messages.count - Self.messageLimit)
         }
+        if role == .error { errorDismissed = false }
     }
 
     func resetConversation(instruction: String?) {
@@ -84,30 +307,112 @@ final class CommandPanelModel: ObservableObject {
     /// are not included: Try Again repeats the original instruction.)
     var retryInstruction: String? {
         guard case .error = phase, let last = messages.last, last.role == .error, last.id == taskErrorID else { return nil }
-        return messages.last(where: { $0.role == .user })?.text
+        return messages.last(where: { $0.role == .user && !$0.isSteer })?.text
     }
 
-    var hasDetails: Bool {
-        setupHint != nil || !(liveTranscript ?? "").isEmpty || !messages.isEmpty
-            || !(activity ?? "").isEmpty || confirmation != nil || latencyText != nil
+    /// The newest reply of the current task.
+    var latestReply: Message? { messages.last(where: { $0.role == .agent }) }
+
+    /// The newest message when it is an error (the Error surface shows it).
+    var newestError: Message? { messages.last.flatMap { $0.role == .error ? $0 : nil } }
+
+    /// The activity without element ids: `Click #12 “Send”` reads `Click “Send”`.
+    var displayActivity: String? {
+        guard let activity = activity?.trimmingCharacters(in: .whitespacesAndNewlines), !activity.isEmpty else { return nil }
+        return Self.strippingElementIDs(activity)
+    }
+
+    static func strippingElementIDs(_ text: String) -> String {
+        text.replacingOccurrences(of: #"#\d+\s*(?=“)"#, with: "", options: .regularExpression)
+    }
+
+    /// The row's headline and whether it is emphasized (primary, medium) or quiet (secondary, regular).
+    var headline: (text: String, emphasized: Bool) {
+        switch surface {
+        case .confirming:
+            return ("Needs your OK", true)
+        case .error:
+            return (newestError?.id == taskErrorID && taskErrorID != nil ? "Couldn't finish" : "Something needs attention", true)
+        case .finished:
+            return (outcome == .stopped ? "Stopped" : "Done", true)
+        default:
+            if phase == .paused { return ("Paused while you use the mouse", false) }
+            if let activity = displayActivity { return (activity, true) }
+            return (phase == .starting ? "Starting…" : "Thinking…", false)
+        }
+    }
+
+    /// Whether the history (rather than a single reply) shows under the rows.
+    var showsHistory: Bool {
+        surface == .conversation || (surface == .steering && panelIsKey && messages.count > 1)
+    }
+
+    /// Whether anything shows below the rows.
+    var sheetIsVisible: Bool {
+        switch surface {
+        case .resting, .listening, .transcribing: return false
+        case .typing: return setupHint != nil
+        case .working, .finished: return latestReply != nil
+        case .steering: return showsHistory || latestReply != nil
+        case .confirming, .conversation: return true
+        case .error: return newestError != nil
+        }
+    }
+
+    /// Kept for snapshot printing.
+    var hasDetails: Bool { sheetIsVisible }
+
+    var width: CGFloat { min(surface.width, maxWidth) }
+
+    private func refreshSurface() {
+        let next = CommandBarSurface.resolve(.init(
+            confirming: confirmation != nil,
+            listening: isListening,
+            settling: settlingTranscript != nil,
+            busy: phase.isBusy,
+            panelIsKey: panelIsKey,
+            hasInput: !input.isEmpty,
+            newestIsError: messages.last?.role == .error,
+            errorDismissed: errorDismissed,
+            messageCount: messages.count,
+            hasOutcome: outcome != nil))
+        if next != surface { surface = next }
     }
 }
 
-/// Microphone level for the waveform, kept separate so ~20 Hz updates only redraw the mic button.
+/// Microphone level for the waveform, kept separate so ~20 Hz updates only redraw the waveform.
 @MainActor
 final class CommandPanelVoiceMeter: ObservableObject {
     @Published private(set) var level: CGFloat = 0
+    /// Smoothed levels, newest first (one per bar distance from the center).
+    @Published private(set) var history: [CGFloat] = Array(repeating: 0, count: CommandBarWaveform.historyLength)
 
     func update(_ raw: Float) {
         let clamped = CGFloat(min(max(raw, 0), 1))
         // Rise fast, fall a little slower, so the bars read as speech rather than flicker.
         let next = clamped > level ? clamped : level * 0.55 + clamped * 0.45
         if abs(next - level) > 0.01 || (next == 0 && level != 0) { level = next }
+        var shifted = history
+        shifted.insert(next, at: 0)
+        shifted.removeLast(shifted.count - CommandBarWaveform.historyLength)
+        if shifted != history { history = shifted }
     }
 
     func reset() {
         if level != 0 { level = 0 }
+        if history.contains(where: { $0 != 0 }) {
+            history = Array(repeating: 0, count: CommandBarWaveform.historyLength)
+        }
     }
+}
+
+/// Where the pointer is over the bar (in the root's coordinate space), from the hosting view's own
+/// tracking: the panel is rarely key and Freefall rarely active, so SwiftUI hover alone misses it.
+/// Separate from the model so pointer moves only redraw the controls that read it.
+@MainActor
+final class CommandBarPointer: ObservableObject {
+    nonisolated static let space = "commandBar"
+    @Published var location: CGPoint?
 }
 
 // MARK: - Command-like text
@@ -149,7 +454,7 @@ enum CommandPanelCommandText {
     private static func code(_ text: String, size: CGFloat) -> AttributedString {
         var run = AttributedString(text)
         run.font = .system(size: size - 0.5, design: .monospaced)
-        run.backgroundColor = Color.white.opacity(0.1)
+        run.backgroundColor = Color.primary.opacity(0.08)
         return run
     }
 }

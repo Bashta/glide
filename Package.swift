@@ -34,5 +34,11 @@ let package = Package(
             path: "Tests/FreefallCoreTests",
             exclude: ["Fixtures"]
         ),
+        // Pure command-bar logic in the app target (anchors, surfaces, timing).
+        .testTarget(
+            name: "FreefallUITests",
+            dependencies: ["Freefall"],
+            path: "Tests/FreefallUITests"
+        ),
     ]
 )

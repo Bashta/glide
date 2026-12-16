@@ -1,29 +1,28 @@
 import AppKit
 
-/// The menu bar item: open the panel, start over, settings, setup, quit.
+/// The menu bar item: open the panel, stop the task, start over, settings, setup, quit.
 @MainActor
 final class StatusItemController {
     private let statusItem: NSStatusItem
     private let openItem: StatusMenuItem
+    private let stopItem: StatusMenuItem
+    private var isBusy = false
 
     init(hotKeyName: String,
          onShowPanel: @escaping () -> Void,
+         onStopTask: @escaping () -> Void,
          onNewConversation: @escaping () -> Void,
          onSettings: @escaping () -> Void,
          onSetup: @escaping () -> Void,
          onQuit: @escaping () -> Void) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = statusItem.button {
-            let image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Freefall")
-            image?.isTemplate = true
-            button.image = image
-            button.toolTip = "Freefall"
-        }
-
         openItem = StatusMenuItem(title: "Open Freefall", handler: onShowPanel)
+        stopItem = StatusMenuItem(title: "Stop Task", handler: onStopTask)
+        stopItem.isEnabled = false
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.addItem(openItem)
+        menu.addItem(stopItem)
         menu.addItem(StatusMenuItem(title: "New Conversation", handler: onNewConversation))
         menu.addItem(.separator())
         menu.addItem(StatusMenuItem(title: "Settings…", keyEquivalent: ",", handler: onSettings))
@@ -33,6 +32,25 @@ final class StatusItemController {
         statusItem.menu = menu
 
         updateHotKeyName(hotKeyName)
+        applySymbol()
+    }
+
+    /// While a task runs (even with the bar minimized) the icon shows motion and Stop Task is enabled.
+    func setBusy(_ busy: Bool) {
+        guard busy != isBusy else { return }
+        isBusy = busy
+        stopItem.isEnabled = busy
+        applySymbol()
+    }
+
+    private func applySymbol() {
+        guard let button = statusItem.button else { return }
+        let name = isBusy ? "cursorarrow.motionlines" : "cursorarrow.rays"
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: isBusy ? "Freefall is working" : "Freefall")
+            ?? NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Freefall")
+        image?.isTemplate = true
+        button.image = image
+        button.toolTip = isBusy ? "Freefall is working" : "Freefall"
     }
 
     /// Shows the current global shortcut next to "Open Freefall".
