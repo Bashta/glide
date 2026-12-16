@@ -512,8 +512,102 @@ public struct ModelPreset: Sendable, Equatable, Identifiable {
         let model = model ?? defaultModel
         return HTTPModelConfig(backend: backend, baseURL: baseURL ?? self.baseURL, model: model,
                                apiKey: backend == .ollama ? "" : apiKey, systemPrompt: systemPrompt,
-                               apiKeyHeader: apiKeyHeader, reasoningEffort: reasoningEffort,
+                               apiKeyHeader: apiKeyHeader,
+                               reasoningEffort: ReasoningEffortLadder.start(model: model, configured: reasoningEffort,
+                                                                            baseURL: baseURL ?? self.baseURL),
                                sendsImages: !isTextOnly(model: model), extraHeaders: extraHeaders)
+    }
+}
+
+/// The `reasoning_effort` values to try, lowest first, when a server rejects the one sent: "none", then
+/// "minimal", then "low". A rejected "low" (or any value not on the ladder) drops the field instead.
+public enum ReasoningEffortLadder {
+    static let steps = ["none", "minimal", "low"]
+
+    /// The next value to try after the server rejected `effort`, or nil when the ladder is exhausted.
+    public static func next(after effort: String?) -> String? {
+        guard let index = position(effort), index + 1 < steps.count else { return nil }
+        return steps[index + 1]
+    }
+
+    /// The effort to start with: for Gemini's OpenAI-compatible API with "none" configured, the lowest
+    /// level the model accepts (Gemini 4 and 3.8+ Flash take "low", other 3.x Flash "minimal", 2.x Flash
+    /// "none"), so the first request isn't rejected. Anything else keeps `configured`.
+    public static func start(model: String, configured: String?, baseURL: URL) -> String? {
+        guard configured?.lowercased() == "none",
+              HTTPModelConfig.normalizedHost(baseURL) == "generativelanguage.googleapis.com",
+              let (major, minor) = geminiVersion(model) else { return configured }
+        let flash = model.lowercased().contains("flash")
+        switch major {
+        case 4...: return "low"
+        case 3 where flash: return minor >= 8 ? "low" : "minimal"
+        default: return configured
+        }
+    }
+
+    /// `remembered` (a value the ladder reached for this model earlier) when it is further down the
+    /// ladder than `configured`; otherwise `configured`.
+    static func resolved(configured: String?, remembered: String?) -> String? {
+        guard let from = position(configured), let to = position(remembered), to > from else { return configured }
+        return steps[to]
+    }
+
+    private static func position(_ effort: String?) -> Int? {
+        guard let effort = effort?.lowercased() else { return nil }
+        return steps.firstIndex(of: effort)
+    }
+
+    /// The major and minor version in a Gemini model id (`gemini-3.8-flash` → 3, 8; `models/gemini-4-x` → 4, 0).
+    private static func geminiVersion(_ model: String) -> (Int, Int)? {
+        let id = model.lowercased()
+        guard let range = id.range(of: "gemini-") else { return nil }
+        let rest = id[range.upperBound...]
+        let numbers = rest.prefix { $0.isNumber || $0 == "." }.split(separator: ".", omittingEmptySubsequences: false)
+        guard let major = numbers.first.flatMap({ Int($0) }) else { return nil }
+        let minor = numbers.count > 1 ? Int(numbers[1]) ?? 0 : 0
+        return (major, minor)
+    }
+}
+
+/// Remembers across launches, per server and model, the `reasoning_effort` the ladder settled on, so the
+/// next launch doesn't pay for the rejected requests again. Keyed by the base URL (scheme, host, port and
+/// path only, never credentials or a query) and the model; stores nothing else, never the API key.
+public struct ReasoningEffortStore {
+    private let defaults: UserDefaults?
+
+    /// Backed by `defaults`; nil keeps nothing (each session only remembers in memory).
+    public init(defaults: UserDefaults?) {
+        self.defaults = defaults
+    }
+
+    /// The app's store, in the standard user defaults.
+    public static var standard: ReasoningEffortStore { ReasoningEffortStore(defaults: .standard) }
+    /// Remembers nothing across sessions.
+    public static let inMemoryOnly = ReasoningEffortStore(defaults: nil)
+
+    static let keyPrefix = "httpModel.reasoningEffort."
+
+    /// The defaults key for `config`'s server and model.
+    static func key(for config: HTTPModelConfig) -> String {
+        var parts = URLComponents()
+        parts.scheme = config.baseURL.scheme?.lowercased()
+        parts.host = HTTPModelConfig.normalizedHost(config.baseURL)
+        parts.port = config.baseURL.port
+        parts.path = config.baseURL.path
+        let base = parts.string ?? HTTPModelConfig.normalizedHost(config.baseURL)
+        return keyPrefix + "\(base)|\(config.model)"
+    }
+
+    func effort(for config: HTTPModelConfig) -> String? {
+        defaults?.string(forKey: Self.key(for: config))
+    }
+
+    func remember(_ effort: String, for config: HTTPModelConfig) {
+        defaults?.set(effort, forKey: Self.key(for: config))
+    }
+
+    func forget(for config: HTTPModelConfig) {
+        defaults?.removeObject(forKey: Self.key(for: config))
     }
 }
 

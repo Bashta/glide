@@ -32,8 +32,11 @@ enum HTTPModelFailure: Error, Sendable, Equatable {
         }
         // Gemini rejects reasoning_effort "none" on thinking-only models without naming it: "Budget 0 is
         // invalid. This model only works in thinking mode."
+        // A lower step of the effort ladder may come back as "Unsupported value: 'minimal'", naming only the
+        // value. Only "none" and "minimal" are matched that way: a quoted "low" isn't distinctive enough.
         if plan.sendsReasoningField, isRequestError,
-           ["reasoning", "think", "budget"].contains(where: { lowered.contains($0) }) {
+           ["reasoning", "think", "budget"].contains(where: { lowered.contains($0) })
+            || Self.quotesEffort(plan.config.reasoningEffort, in: lowered) {
             return .reasoningEffort
         }
         if plan.sendsThinkingField, status == 400,
@@ -54,6 +57,12 @@ enum HTTPModelFailure: Error, Sendable, Equatable {
             if newestUserHasImage, isRequestError, wantsString { return .images }
         }
         return nil
+    }
+
+    /// True when `message` (lowercased) quotes `effort` and it is "none" or "minimal".
+    private static func quotesEffort(_ effort: String?, in message: String) -> Bool {
+        guard let effort = effort?.lowercased(), effort == "none" || effort == "minimal" else { return false }
+        return message.contains("'\(effort)'") || message.contains("\"\(effort)\"")
     }
 }
 

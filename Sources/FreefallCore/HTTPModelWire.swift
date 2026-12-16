@@ -1,4 +1,7 @@
 import Foundation
+import os
+
+private let modelLog = Logger(subsystem: "app.freefall", category: "model-http")
 
 // MARK: - Conversation
 
@@ -596,6 +599,9 @@ enum HTTPStreamEvent: Sendable, Equatable {
     /// The server rejected an optional feature (thinking setting, `reasoning_effort`, images); the request
     /// was retried without it.
     case featureRejected(HTTPModelFeature)
+    /// The server rejected the `reasoning_effort` sent; the request was retried with this next step of
+    /// `ReasoningEffortLadder`.
+    case effortLowered(String)
 }
 
 struct HTTPUsage: Sendable, Equatable {
@@ -967,47 +973,85 @@ struct ThinkTagFilter {
 enum HTTPModelTransport {
     /// Sends `plan` and reports every event to `emit`, in order. Returns after the server closed a complete
     /// reply; throws `HTTPModelFailure` (or `CancellationError` when the task was cancelled).
-    static func run(_ initialPlan: HTTPModelRequestPlan, session: URLSession,
+    ///
+    /// A rejected optional feature is dropped (a rejected `reasoning_effort` first steps down
+    /// `ReasoningEffortLadder`) and the request sent again. A transient failure is sent again as `retry`
+    /// allows, but only while no visible text has been emitted: after that a line may already have run.
+    /// - Parameter sleep: Waits before a retry (tests record the waits instead).
+    static func run(_ initialPlan: HTTPModelRequestPlan, session: URLSession, retry: HTTPRetryPolicy = .standard,
+                    sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                     emit: (HTTPStreamEvent) -> Void) async throws {
         var plan = initialPlan
+        var emittedText = false
+        var retries = 0
+        let clock = ContinuousClock()
+        let started = clock.now
+        func forward(_ event: HTTPStreamEvent) {
+            if case .text = event { emittedText = true }
+            emit(event)
+        }
         while true {
             try Task.checkCancellation()
             let request = try HTTPModelWire.chatRequest(for: plan)
+            var retryAfter: Duration?
             do {
-                let (bytes, response) = try await session.bytes(for: request, delegate: HTTPRedirectGuard.shared)
-                guard let http = response as? HTTPURLResponse else { throw HTTPModelFailure.invalidResponse }
-                if let failure = HTTPRedirectGuard.failure(for: http, request: request) { throw failure }
-                guard (200..<300).contains(http.statusCode) else {
-                    let body = try await readBody(bytes, limit: 64 * 1024)
-                    let failure = HTTPModelErrors.failure(status: http.statusCode, body: body)
-                    // Each feature is dropped at most once (it is then disabled), so this loop ends.
-                    if let feature = failure.rejectedFeature(in: plan) {
+                do {
+                    try await send(request, plan: plan, session: session, retryAfter: &retryAfter, emit: forward)
+                    return
+                } catch let error as URLError {
+                    if error.code == .cancelled || Task.isCancelled { throw CancellationError() }
+                    throw HTTPModelFailure.transport(code: error.code.rawValue)
+                }
+            } catch let failure as HTTPModelFailure {
+                if !emittedText, let feature = failure.rejectedFeature(in: plan) {
+                    // Each feature is dropped at most once and the ladder only moves down, so this loop ends.
+                    if feature == .reasoningEffort, let next = ReasoningEffortLadder.next(after: plan.config.reasoningEffort) {
+                        plan.config.reasoningEffort = next
+                        emit(.effortLowered(next))
+                    } else {
                         plan.disabledFeatures.insert(feature)
                         emit(.featureRejected(feature))
-                        continue
                     }
-                    throw failure
+                    continue
                 }
-                let isJSON = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("json")
-                if plan.config.backend == .ollama {
-                    try await readOllama(bytes, emit: emit)
-                } else if plan.config.backend == .openAI {
-                    if isJSON {
-                        try await readOpenAIJSON(bytes, emit: emit)
-                    } else {
-                        let holds = ThinkTagFilter.mayOpenUntagged(model: plan.config.model)
-                        try await readOpenAISSE(bytes, thinkFilter: ThinkTagFilter(holdsUntaggedStart: holds), emit: emit)
-                    }
-                } else if isJSON {
-                    try await readAnthropicJSON(bytes, emit: emit)
-                } else {
-                    try await readAnthropicSSE(bytes, emit: emit)
-                }
-                return
-            } catch let error as URLError {
-                if error.code == .cancelled || Task.isCancelled { throw CancellationError() }
-                throw HTTPModelFailure.transport(code: error.code.rawValue)
+                guard !emittedText else { throw failure }
+                let decision = retry.decision(for: failure, retryAfter: retryAfter, attempt: retries,
+                                              elapsed: started.duration(to: clock.now),
+                                              serverIsLocal: plan.config.isLoopbackHost)
+                guard case let .retry(delay) = decision else { throw failure }
+                retries += 1
+                modelLog.info("Retrying \(plan.config.providerName, privacy: .public) after a transient failure (attempt \(retries + 1), wait \(String(describing: delay), privacy: .public))")
+                if delay > .zero { try await sleep(delay) }
             }
+        }
+    }
+
+    /// One attempt: sends `request` and reads the reply. A non-2xx answer is thrown as a failure (with its
+    /// `Retry-After` in `retryAfter`).
+    private static func send(_ request: URLRequest, plan: HTTPModelRequestPlan, session: URLSession,
+                             retryAfter: inout Duration?, emit: (HTTPStreamEvent) -> Void) async throws {
+        let (bytes, response) = try await session.bytes(for: request, delegate: HTTPRedirectGuard.shared)
+        guard let http = response as? HTTPURLResponse else { throw HTTPModelFailure.invalidResponse }
+        if let failure = HTTPRedirectGuard.failure(for: http, request: request) { throw failure }
+        guard (200..<300).contains(http.statusCode) else {
+            retryAfter = HTTPRetryPolicy.retryAfter(header: http.value(forHTTPHeaderField: "Retry-After"))
+            let body = try await readBody(bytes, limit: 64 * 1024)
+            throw HTTPModelErrors.failure(status: http.statusCode, body: body)
+        }
+        let isJSON = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("json")
+        if plan.config.backend == .ollama {
+            try await readOllama(bytes, emit: emit)
+        } else if plan.config.backend == .openAI {
+            if isJSON {
+                try await readOpenAIJSON(bytes, emit: emit)
+            } else {
+                let holds = ThinkTagFilter.mayOpenUntagged(model: plan.config.model)
+                try await readOpenAISSE(bytes, thinkFilter: ThinkTagFilter(holdsUntaggedStart: holds), emit: emit)
+            }
+        } else if isJSON {
+            try await readAnthropicJSON(bytes, emit: emit)
+        } else {
+            try await readAnthropicSSE(bytes, emit: emit)
         }
     }
 

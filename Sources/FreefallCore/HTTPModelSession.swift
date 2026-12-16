@@ -40,11 +40,17 @@ public final class HTTPModelSession: ClaudeSessioning {
     /// Per optional feature, the models (keyed by backend, host and model) whose server rejected it this
     /// session (the thinking setting, `reasoning_effort`, images).
     private var rejectedFeatures: [HTTPModelFeature: Set<String>] = [:]
+    /// Per model (keyed like `rejectedFeatures`), the `reasoning_effort` the ladder stepped down to after
+    /// the server rejected a lower one. Mirrored in `effortStore` so the next launch starts there.
+    private var loweredEffort: [String: String] = [:]
+    private let effortStore: ReasoningEffortStore
 
     // Tunables (internal so tests can lower them).
     var warmUpInterval: Duration = .seconds(20)
     var historyTurnLimit = 60
     var historyTrimTarget = 50
+    var retryPolicy: HTTPRetryPolicy = .standard
+    var retrySleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
 
     private struct QueuedTurn {
         let id: UInt64
@@ -53,7 +59,7 @@ public final class HTTPModelSession: ClaudeSessioning {
 
     private final class ActiveTurn {
         let id: UInt64
-        let config: HTTPModelConfig
+        var config: HTTPModelConfig
         let startedAt = ContinuousClock.now
         var consumer: Task<Void, Never>?
         var producer: Task<Void, Never>?
@@ -87,8 +93,11 @@ public final class HTTPModelSession: ClaudeSessioning {
     ///     (cache the Keychain value). nil means no provider is configured.
     ///   - urlSession: Tests inject a stubbed session. By default one ephemeral session is created and kept
     ///     for the lifetime of this object.
-    public init(configProvider: @escaping @MainActor () -> HTTPModelConfig?, urlSession: URLSession? = nil) {
+    ///   - effortStore: Where the `reasoning_effort` a model settled on is remembered across launches.
+    public init(configProvider: @escaping @MainActor () -> HTTPModelConfig?, urlSession: URLSession? = nil,
+                effortStore: ReasoningEffortStore = .standard) {
         self.configProvider = configProvider
+        self.effortStore = effortStore
         self.lease = URLSessionLease(session: urlSession ?? Self.makeURLSession(), owned: urlSession == nil)
     }
 
@@ -220,7 +229,7 @@ public final class HTTPModelSession: ClaudeSessioning {
         var firstTokenMs: Int?
         var reply = ""
         do {
-            try await HTTPModelTransport.run(plan, session: session) { event in
+            try await HTTPModelTransport.run(plan, session: session, retry: .none) { event in
                 guard case let .text(text) = event else { return }
                 if firstTokenMs == nil { firstTokenMs = milliseconds(started.duration(to: clock.now)) }
                 reply += text
@@ -322,6 +331,13 @@ public final class HTTPModelSession: ClaudeSessioning {
         return disabled
     }
 
+    /// The configured `reasoning_effort`, or the lower step the ladder reached for this model earlier (this
+    /// session or a previous launch). Applied to the whole config so the output limit matches it.
+    private func effectiveReasoningEffort(for config: HTTPModelConfig) -> String? {
+        let remembered = loweredEffort[modelKey(config)] ?? effortStore.effort(for: config)
+        return ReasoningEffortLadder.resolved(configured: config.reasoningEffort, remembered: remembered)
+    }
+
     private func startNextTurnIfIdle() {
         while active == nil, isRunning, !queue.isEmpty {
             let next = queue.removeFirst()
@@ -339,7 +355,9 @@ public final class HTTPModelSession: ClaudeSessioning {
         }
     }
 
-    private func begin(_ next: QueuedTurn, config: HTTPModelConfig) {
+    private func begin(_ next: QueuedTurn, config original: HTTPModelConfig) {
+        var config = original
+        config.reasoningEffort = effectiveReasoningEffort(for: original)
         let disabled = disabledFeatures(for: config)
         // A model that can't see images keeps the note in the history, not the screenshot.
         let blocks = disabled.contains(.images) ? HTTPModelHistory.withoutImages(next.blocks) : next.blocks
@@ -352,10 +370,14 @@ public final class HTTPModelSession: ClaudeSessioning {
         let plan = HTTPModelRequestPlan(config: config, messages: history, disabledFeatures: disabled)
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: HTTPStreamEvent.self)
         let lease = self.lease
+        let retry = retryPolicy
+        let sleep = retrySleep
         let producer = Task.detached(priority: .userInitiated) {
             do {
                 try await lease.withSession { session in
-                    try await HTTPModelTransport.run(plan, session: session) { continuation.yield($0) }
+                    try await HTTPModelTransport.run(plan, session: session, retry: retry, sleep: sleep) {
+                        continuation.yield($0)
+                    }
                 }
                 continuation.finish()
             } catch {
@@ -407,7 +429,17 @@ public final class HTTPModelSession: ClaudeSessioning {
             rejectedFeatures[feature, default: []].insert(modelKey(turn.config))
             turn.disabledFeatures.insert(feature)
             if feature == .images { history = HTTPModelHistory.withoutImages(history) }
+            if feature == .reasoningEffort {
+                // Every step of the ladder was rejected: the field is left out, and nothing is remembered.
+                loweredEffort[modelKey(turn.config)] = nil
+                effortStore.forget(for: turn.config)
+            }
             modelLog.info("\(turn.config.providerName, privacy: .public) rejected \(feature.rawValue, privacy: .public) for \(turn.config.model, privacy: .public); sending without it")
+        case let .effortLowered(effort):
+            loweredEffort[modelKey(turn.config)] = effort
+            effortStore.remember(effort, for: turn.config)
+            turn.config.reasoningEffort = effort
+            modelLog.info("\(turn.config.providerName, privacy: .public) rejected the reasoning effort for \(turn.config.model, privacy: .public); trying \(effort, privacy: .public)")
         case .finished:
             complete(turn)
         }
