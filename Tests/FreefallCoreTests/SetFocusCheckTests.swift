@@ -36,8 +36,31 @@ final class SetFocusCheckTests: XCTestCase {
 
     func testElementTargetProceedsWhenFocusIsTheTargetOrInsideIt() {
         XCTAssertEqual(element(.same), .proceed)
-        XCTAssertEqual(element(.related), .proceed)
+        XCTAssertEqual(element(.inside), .proceed)
+        XCTAssertEqual(element(.inside, role: nil), .proceed)
         XCTAssertEqual(element(.same, deadline: true), .proceed)
+    }
+
+    func testElementTargetProceedsWhenAComboBoxAroundItHasFocus() {
+        XCTAssertEqual(element(.around, role: "AXComboBox"), .proceed)
+        XCTAssertEqual(element(.around, role: "AXTextField"), .proceed)
+        XCTAssertEqual(element(.around, role: "AXTextArea"), .proceed)
+    }
+
+    func testFocusOnADialogAroundTheFieldWaitsThenRefuses() {
+        // A web dialog focuses its own container; the field inside didn't take the focus yet.
+        XCTAssertEqual(element(.around, role: "AXGroup"), .wait)
+        XCTAssertEqual(element(.around, role: nil), .wait)
+        guard case .refuse(let message) = element(.around, role: "AXGroup", deadline: true) else {
+            return XCTFail("expected a refusal")
+        }
+        XCTAssertTrue(message.contains("nothing was typed"), message)
+    }
+
+    func testControlInsideTheTargetIsNotAField() {
+        // The model aimed at a search box wrapper; the click focused the clear button inside it.
+        XCTAssertEqual(element(.inside, role: "AXButton"), .wait)
+        XCTAssertEqual(element(.inside, role: "AXLink"), .wait)
     }
 
     func testElementTargetWaitsWhenFocusIsElsewhereThenRefuses() {
@@ -46,7 +69,7 @@ final class SetFocusCheckTests: XCTestCase {
             return XCTFail("expected a refusal")
         }
         XCTAssertEqual(message, "#12 did not take keyboard focus (focus is in a textarea); nothing was typed. "
-                       + "Look again or click it first")
+                       + "Look again, or click it and use type")
     }
 
     func testElementTargetProceedsWhenFocusCannotBeRead() {
@@ -55,9 +78,10 @@ final class SetFocusCheckTests: XCTestCase {
     }
 
     func testFocusOnThePageAroundAWebFieldIsNotEnough() {
-        XCTAssertEqual(element(.related, role: "AXWebArea"), .wait)
-        XCTAssertEqual(element(.related, role: "AXScrollArea"), .wait)
-        guard case .refuse(let message) = element(.related, role: "AXWebArea", deadline: true) else {
+        XCTAssertEqual(element(.around, role: "AXWebArea"), .wait)
+        XCTAssertEqual(element(.around, role: "AXScrollArea"), .wait)
+        XCTAssertEqual(element(.inside, role: "AXWebArea"), .wait)
+        guard case .refuse(let message) = element(.around, role: "AXWebArea", deadline: true) else {
             return XCTFail("expected a refusal")
         }
         XCTAssertTrue(message.contains("focus is in a webpage"))
@@ -100,8 +124,13 @@ final class SetFocusCheckTests: XCTestCase {
 
     func testFastPathNeedsAPositiveReading() {
         XCTAssertTrue(SetFocusCheck.focusLanded(focusedRole: "AXTextField", relation: .same))
-        XCTAssertTrue(SetFocusCheck.focusLanded(focusedRole: "AXTextField", relation: .related))
-        XCTAssertFalse(SetFocusCheck.focusLanded(focusedRole: "AXWebArea", relation: .related))
+        XCTAssertTrue(SetFocusCheck.focusLanded(focusedRole: "AXTextField", relation: .inside))
+        XCTAssertTrue(SetFocusCheck.focusLanded(focusedRole: "AXComboBox", relation: .around))
+        XCTAssertFalse(SetFocusCheck.focusLanded(focusedRole: "AXWebArea", relation: .inside))
+        // An AX focus request that the app (Chrome) applies later reads back the old focus: a
+        // dialog around the field must not count as the field.
+        XCTAssertFalse(SetFocusCheck.focusLanded(focusedRole: "AXGroup", relation: .around))
+        XCTAssertFalse(SetFocusCheck.focusLanded(focusedRole: "AXButton", relation: .inside))
         XCTAssertFalse(SetFocusCheck.focusLanded(focusedRole: nil, relation: .unknown))
         XCTAssertFalse(SetFocusCheck.focusLanded(focusedRole: "AXTextArea", relation: .different))
     }

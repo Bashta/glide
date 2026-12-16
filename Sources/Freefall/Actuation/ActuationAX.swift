@@ -368,9 +368,9 @@ extension ActuationAX {
         }.value
     }
 
-    /// How `focused` relates to `target`: the same element, one within `maxHops` parents of the
-    /// other (a combo box and its inner text field), different, or unknown when no focused element
-    /// was read. The parent walks run off the main thread and stop at the window.
+    /// How `focused` relates to `target`: the same element, inside it or around it (within
+    /// `maxHops` parents: a combo box and its inner text field), different, or unknown when no
+    /// focused element was read. The parent walks run off the main thread and stop at the window.
     static func relation(of focused: AXUIElement?, to target: AXUIElement,
                          maxHops: Int = 4) async -> SetFocusCheck.FocusRelation {
         guard let focused else { return .unknown }
@@ -378,10 +378,8 @@ extension ActuationAX {
         let focusedBox = ElementBox(element: focused)
         let targetBox = ElementBox(element: target)
         return await Task.detached(priority: .userInitiated) { () -> SetFocusCheck.FocusRelation in
-            if hasAncestor(focusedBox.element, equalTo: targetBox.element, maxHops: maxHops)
-                || hasAncestor(targetBox.element, equalTo: focusedBox.element, maxHops: maxHops) {
-                return .related
-            }
+            if hasAncestor(focusedBox.element, equalTo: targetBox.element, maxHops: maxHops) { return .inside }
+            if hasAncestor(targetBox.element, equalTo: focusedBox.element, maxHops: maxHops) { return .around }
             return .different
         }.value
     }
@@ -397,7 +395,8 @@ extension ActuationAX {
                 guard let step = roleAndParent(of: current) else { return nil }
                 if step.role == "AXWebArea" { return true }
                 if step.role == kAXWindowRole || step.role == kAXApplicationRole { return false }
-                guard let parent = step.parent else { return false }
+                // The chain broke before reaching the window: unknown, not "outside a page".
+                guard let parent = step.parent else { return nil }
                 current = parent
             }
             return nil

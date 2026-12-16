@@ -35,18 +35,29 @@ public enum KeyboardTarget {
         /// A keyboard action was already refused: later ones in the same batch are refused
         /// without waiting again.
         public var refused: Bool
+        /// System uptime when the hold was set.
+        public var setAt: TimeInterval
 
-        public init(pid: Int32, name: String, observationStamp: Date?, generation: Int, refused: Bool = false) {
+        /// A hold covers the rest of one batch; this bounds it for runs that never look again
+        /// (instant commands, or a task that ended with `done` right after the `open`), so it
+        /// can't refuse keys in a later task while the user's own app is legitimately in front.
+        public static let lifetime: TimeInterval = 30
+
+        public init(pid: Int32, name: String, observationStamp: Date?, generation: Int, setAt: TimeInterval,
+                    refused: Bool = false) {
             self.pid = pid
             self.name = name
             self.observationStamp = observationStamp
             self.generation = generation
+            self.setAt = setAt
             self.refused = refused
         }
 
-        /// The hold ended: the model has looked again since, or the queue was cancelled.
-        public func isStale(observationStamp current: Date?, generation currentGeneration: Int) -> Bool {
-            current != observationStamp || currentGeneration != generation
+        /// The hold ended: the model has looked again since, the queue was cancelled, or it
+        /// outlived `lifetime` (`now` is system uptime).
+        public func isStale(observationStamp current: Date?, generation currentGeneration: Int,
+                            now: TimeInterval) -> Bool {
+            current != observationStamp || currentGeneration != generation || now - setAt >= Self.lifetime
         }
     }
 

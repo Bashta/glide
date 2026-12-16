@@ -59,8 +59,9 @@ final class ActionExecutor: ActionExecuting {
     private var isDroppingAfterDecline = false
     private var droppedAfterDeclineCount = 0
     /// Set when an `open` returned before its app came to the front: keys wait for that app (see
-    /// `ensureKeyboardTarget`). It ends when the app is in front, at the next observation, or on
-    /// `cancelAll` (a new generation).
+    /// `ensureKeyboardTarget`). It ends when the app is in front, at the next observation, when the
+    /// agent loop reads the feedback (`takeFeedback`, the end of a batch or instant run), on
+    /// `cancelAll` (a new generation), or after `KeyboardTarget.Hold.lifetime`.
     private var keyboardHold: KeyboardTarget.Hold?
 
     private static let logger = Logger(subsystem: "app.freefall", category: "executor")
@@ -153,6 +154,7 @@ final class ActionExecutor: ActionExecuting {
         feedback.removeAll()
         droppedAfterDeclineCount = 0
         isDroppingAfterDecline = false
+        keyboardHold = nil // the batch is over; the next one starts from a fresh look
         return items
     }
 
@@ -582,10 +584,12 @@ final class ActionExecutor: ActionExecuting {
         }
     }
 
-    /// The keyboard hold, unless it has ended (the model looked again, or the queue was cancelled).
+    /// The keyboard hold, unless it has ended (the model looked again, the queue was cancelled, or
+    /// it expired).
     private func activeKeyboardHold() -> KeyboardTarget.Hold? {
         guard let hold = keyboardHold else { return nil }
-        if hold.isStale(observationStamp: resolver.lastObservation?.timestamp, generation: generation) {
+        if hold.isStale(observationStamp: resolver.lastObservation?.timestamp, generation: generation,
+                        now: ProcessInfo.processInfo.systemUptime) {
             keyboardHold = nil
             return nil
         }
@@ -649,7 +653,8 @@ final class ActionExecutor: ActionExecuting {
         if let note { message += " (\(note))" }
         if let pending = result.notFrontmost {
             keyboardHold = KeyboardTarget.Hold(pid: pending.pid, name: pending.name,
-                                               observationStamp: resolver.lastObservation?.timestamp, generation: gen)
+                                               observationStamp: resolver.lastObservation?.timestamp, generation: gen,
+                                               setAt: ProcessInfo.processInfo.systemUptime)
             message += "; keys wait for it and are refused if another app stays in front"
         } else {
             keyboardHold = nil

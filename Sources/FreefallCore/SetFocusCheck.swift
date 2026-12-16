@@ -11,8 +11,13 @@ public enum SetFocusCheck {
     public enum FocusRelation: Equatable, Sendable {
         /// The very same element.
         case same
-        /// One sits inside the other, a few parents up (a combo box and its inner text field).
-        case related
+        /// The focus sits inside the target, a few parents down (the inner text field of a combo
+        /// box the model aimed at).
+        case inside
+        /// The focus is on an element a few parents above the target: a combo box around the inner
+        /// field the model aimed at, but also a web dialog or page that kept the focus when the
+        /// field inside it didn't take it.
+        case around
         /// A known element that is neither.
         case different
         /// No focused element could be read (the app reports none, or didn't answer).
@@ -49,20 +54,23 @@ public enum SetFocusCheck {
         return "#\(id) is \(article(for: name)) \(name), not a text field; nothing was typed"
     }
 
-    /// Whether the focus reading shows the target has the keyboard: the same element, or a
-    /// related one that isn't a whole page, list or scroll area (a click into a web field can
-    /// leave focus on the page around it for a moment).
+    /// Whether the focus reading shows the target has the keyboard: the same element; an element
+    /// inside it that isn't a whole page, list or scroll area, or a control that never takes text;
+    /// or a text field around it (a combo box). Any other element around the target (a web dialog
+    /// that kept focus, the page around a web field for a moment after a click) means the target
+    /// doesn't have the keyboard: ⌘A there would select the dialog or page.
     public static func focusLanded(focusedRole: String?, relation: FocusRelation) -> Bool {
         switch relation {
         case .same: return true
-        case .related: return !isContainer(focusedRole)
+        case .inside: return !isContainer(focusedRole) && focusedRole.map(nonTextRoles.contains) != true
+        case .around: return focusedRole.map(UIElementInfo.textInputRoles.contains) == true
         case .different, .unknown: return false
         }
     }
 
     /// The decision after clicking the target, for one focus reading.
     ///
-    /// - Element targets: the focus must be the target or related to it. Another element waits
+    /// - Element targets: the focus must have landed (see `focusLanded`). Another element waits
     ///   until the deadline (Chrome briefly reports the page as focused right after a click),
     ///   then refuses. An unknown focus proceeds, as before, because some apps (Electron) report
     ///   no focus at all.
@@ -82,8 +90,10 @@ public enum SetFocusCheck {
             let name = displayName(role)
             return "\(article(for: name)) \(name)"
         } ?? "another element"
+        // `set` would click and check again; `type` after a `click` is the way past a check that
+        // can't see this app's focus correctly.
         return .refuse("\(targetName) did not take keyboard focus (focus is in \(place)); nothing was typed. "
-                       + "Look again or click it first")
+                       + "Look again, or click it and use type")
     }
 
     private static func isContainer(_ role: String?) -> Bool {

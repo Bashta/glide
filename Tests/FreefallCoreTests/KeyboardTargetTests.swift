@@ -45,22 +45,31 @@ final class KeyboardTargetTests: XCTestCase {
 
     func testHoldEndsAtTheNextObservation() {
         let seen = Date(timeIntervalSince1970: 1_000)
-        let hold = KeyboardTarget.Hold(pid: 42, name: "Notes", observationStamp: seen, generation: 3)
-        XCTAssertFalse(hold.isStale(observationStamp: seen, generation: 3))
-        XCTAssertTrue(hold.isStale(observationStamp: seen.addingTimeInterval(2), generation: 3))
-        XCTAssertTrue(hold.isStale(observationStamp: nil, generation: 3))
+        let hold = KeyboardTarget.Hold(pid: 42, name: "Notes", observationStamp: seen, generation: 3, setAt: 500)
+        XCTAssertFalse(hold.isStale(observationStamp: seen, generation: 3, now: 501))
+        XCTAssertTrue(hold.isStale(observationStamp: seen.addingTimeInterval(2), generation: 3, now: 501))
+        XCTAssertTrue(hold.isStale(observationStamp: nil, generation: 3, now: 501))
     }
 
     func testHoldEndsWhenTheQueueIsCancelled() {
         let seen = Date(timeIntervalSince1970: 1_000)
-        let hold = KeyboardTarget.Hold(pid: 42, name: "Notes", observationStamp: seen, generation: 3)
-        XCTAssertTrue(hold.isStale(observationStamp: seen, generation: 4))
+        let hold = KeyboardTarget.Hold(pid: 42, name: "Notes", observationStamp: seen, generation: 3, setAt: 500)
+        XCTAssertTrue(hold.isStale(observationStamp: seen, generation: 4, now: 501))
     }
 
     func testHoldWithoutAnyObservationLastsUntilOneArrives() {
-        let hold = KeyboardTarget.Hold(pid: 42, name: "Notes", observationStamp: nil, generation: 0)
-        XCTAssertFalse(hold.isStale(observationStamp: nil, generation: 0))
+        let hold = KeyboardTarget.Hold(pid: 42, name: "Notes", observationStamp: nil, generation: 0, setAt: 500)
+        XCTAssertFalse(hold.isStale(observationStamp: nil, generation: 0, now: 501))
         XCTAssertFalse(hold.refused)
+    }
+
+    func testHoldExpiresForRunsThatNeverLookAgain() {
+        // An instant command or a task that ended with `done` right after the `open`: no new
+        // observation follows, but the hold must not refuse keys in a later task.
+        let seen = Date(timeIntervalSince1970: 1_000)
+        let hold = KeyboardTarget.Hold(pid: 42, name: "Notes", observationStamp: seen, generation: 3, setAt: 500)
+        XCTAssertFalse(hold.isStale(observationStamp: seen, generation: 3, now: 500 + 5))
+        XCTAssertTrue(hold.isStale(observationStamp: seen, generation: 3, now: 500 + KeyboardTarget.Hold.lifetime))
     }
 
     // MARK: - System dialogs
