@@ -130,9 +130,27 @@ public protocol Perceiving: AnyObject {
     /// `needsScreenshot` is pure and may be called on any thread. The default implementation observes
     /// a second time with a screenshot.
     func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool) async -> ScreenObservation
+    /// `observe(includeScreenshot:)`, or with `wholeDisplay` a canvas (and screenshot) covering the whole display,
+    /// never cropped to the front window: for a screenshot the model asked for, since what it looks for may lie
+    /// outside the window (the Dock, a menu bar extra, another app). The default ignores `wholeDisplay`.
+    func observe(includeScreenshot: Bool, wholeDisplay: Bool) async -> ScreenObservation
+    /// `observe(screenshotIf:)`, with `wholeDisplay` as in `observe(includeScreenshot:wholeDisplay:)`.
+    func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool,
+                 wholeDisplay: Bool) async -> ScreenObservation
 }
 
 extension Perceiving {
+    @MainActor
+    public func observe(includeScreenshot: Bool, wholeDisplay: Bool) async -> ScreenObservation {
+        await observe(includeScreenshot: includeScreenshot)
+    }
+
+    @MainActor
+    public func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool,
+                        wholeDisplay: Bool) async -> ScreenObservation {
+        await observe(screenshotIf: needsScreenshot)
+    }
+
     @MainActor
     public func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool) async -> ScreenObservation {
         let first = await observe(includeScreenshot: false)

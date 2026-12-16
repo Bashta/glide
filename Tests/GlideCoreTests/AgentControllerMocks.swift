@@ -132,6 +132,20 @@ final class MockPerception: Perceiving {
         held?.resume()
         held = nil
     }
+
+    /// `wholeDisplay` of every call that passed one.
+    private(set) var wholeDisplayRequests: [Bool] = []
+
+    func observe(includeScreenshot: Bool, wholeDisplay: Bool) async -> ScreenObservation {
+        wholeDisplayRequests.append(wholeDisplay)
+        return await observe(includeScreenshot: includeScreenshot)
+    }
+
+    func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool,
+                 wholeDisplay: Bool) async -> ScreenObservation {
+        wholeDisplayRequests.append(wholeDisplay)
+        return await observe(screenshotIf: needsScreenshot)
+    }
 }
 
 @MainActor

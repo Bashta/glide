@@ -1271,6 +1271,22 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertNil(session.sent[2].image)
     }
 
+    func testAScreenshotTheModelAsksForCoversTheWholeDisplay() async {
+        await startTask()
+        session.reply("look screenshot\n")
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(perception.wholeDisplayRequests.last, true, "not cropped to the front window")
+        session.reply("look\n")
+        await waitUntil { session.sent.count == 3 }
+        XCTAssertEqual(perception.wholeDisplayRequests.last, false, "later looks may be cropped again")
+    }
+
+    func testAScreenshotPolicyOfAlwaysStillAllowsTheWindowCrop() async {
+        settings.screenshotPolicy = .always
+        await startTask()
+        XCTAssertEqual(perception.wholeDisplayRequests, [false])
+    }
+
     func testPerceptionCanDecideOnTheScreenshotInOnePass() async {
         let onePass = OnePassPerception()
         let session = MockSession()

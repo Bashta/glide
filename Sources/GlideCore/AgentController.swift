@@ -640,7 +640,7 @@ public final class AgentController: ActionExecutorDelegate {
             }
             guard let settled = await self.settle(settle.plan, baseline: lastScreenFingerprint, batchEnded: settle.batchEnded,
                                                   first: (observation, started), generation: gen,
-                                                  screenshotIf: screenshotIf) else { return }
+                                                  screenshotIf: screenshotIf, wholeDisplay: wantScreenshot) else { return }
             if settled.reads > 1 {
                 observation = settled.observation
                 readStarted = settled.lastReadStarted
@@ -652,20 +652,23 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     /// One observation under the screenshot policy. nil when a stop or steer abandoned the task meanwhile.
+    /// A screenshot the model asked for covers the whole display (not just the front window): what it looks
+    /// for may be outside the window.
     private func observeOnce(_ current: AgentSettings, modelAsked: Bool, generation gen: Int) async -> ScreenObservation? {
         let upFront = Self.screenshotUpFront(policy: current.screenshotPolicy, modelAsked: modelAsked)
         var observation: ScreenObservation
         if upFront || current.screenshotPolicy == .never {
-            observation = await perception.observe(includeScreenshot: upFront)
+            observation = await perception.observe(includeScreenshot: upFront, wholeDisplay: modelAsked)
         } else {
             // `.auto`: only pay for a screenshot once the element list turns out not to be enough. The
             // perception layer decides that in the same pass, right after reading the tree.
             let policy = current.screenshotPolicy
             let threshold = current.sparseElementThreshold
-            observation = await perception.observe(screenshotIf: { candidate in
+            let needsScreenshot: @Sendable (ScreenObservation) -> Bool = { candidate in
                 AgentController.needsScreenshot(policy: policy, modelAsked: false, observation: candidate,
                                                 sparseThreshold: threshold)
-            })
+            }
+            observation = await perception.observe(screenshotIf: needsScreenshot, wholeDisplay: false)
         }
         guard gen == generation else { return nil }
         if current.screenshotPolicy == .never { observation.screenshotJPEG = nil }
@@ -680,11 +683,13 @@ public final class AgentController: ActionExecutorDelegate {
 
     /// Looks at the screen on `plan`'s schedule until it shows the batch's effect (or `goal` is met) or the
     /// plan runs out; the continuation and the done check share it. Looks after `first` carry a screenshot
-    /// only when `screenshotIf` asks for one. nil when a stop or steer abandoned the task meanwhile.
+    /// only when `screenshotIf` asks for one, and cover the whole display with `wholeDisplay` (see `observeOnce`).
+    /// nil when a stop or steer abandoned the task meanwhile.
     private func settle(_ plan: SettleTracker.Plan, baseline: Int?, batchEnded: ContinuousClock.Instant,
                         first: (observation: ScreenObservation, started: ContinuousClock.Instant)?, generation gen: Int,
                         goal: ((ScreenObservation) -> Bool)? = nil,
-                        screenshotIf: (@Sendable (ScreenObservation) -> Bool)? = nil) async -> Settled? {
+                        screenshotIf: (@Sendable (ScreenObservation) -> Bool)? = nil,
+                        wholeDisplay: Bool = false) async -> Settled? {
         let clock = ContinuousClock()
         var tracker = SettleTracker(baseline: baseline, plan: plan)
         var observation: ScreenObservation
@@ -707,9 +712,9 @@ public final class AgentController: ActionExecutorDelegate {
                 guard gen == generation else { return nil }
                 started = clock.now
                 if let screenshotIf {
-                    observation = await perception.observe(screenshotIf: screenshotIf)
+                    observation = await perception.observe(screenshotIf: screenshotIf, wholeDisplay: wholeDisplay)
                 } else {
-                    observation = await perception.observe(includeScreenshot: false)
+                    observation = await perception.observe(includeScreenshot: false, wholeDisplay: wholeDisplay)
                 }
                 guard gen == generation else { return nil }
             }

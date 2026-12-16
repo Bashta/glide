@@ -107,19 +107,29 @@ final class PerceptionEngine: Perceiving, ElementResolving {
     // MARK: - Perceiving
 
     func observe(includeScreenshot: Bool) async -> ScreenObservation {
-        await observe(screenshot: includeScreenshot ? .always : .never)
+        await observe(screenshot: includeScreenshot ? .always : .never, wholeDisplay: false)
+    }
+
+    func observe(includeScreenshot: Bool, wholeDisplay: Bool) async -> ScreenObservation {
+        await observe(screenshot: includeScreenshot ? .always : .never, wholeDisplay: wholeDisplay)
     }
 
     /// One pass: the tree is read once and a screenshot is captured only if `needsScreenshot` asks for it,
     /// for the display and canvas this pass worked out.
     func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool) async -> ScreenObservation {
-        await observe(screenshot: .ifNeeded(needsScreenshot))
+        await observe(screenshot: .ifNeeded(needsScreenshot), wholeDisplay: false)
     }
 
-    private func observe(screenshot: ScreenshotDecision) async -> ScreenObservation {
+    func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool,
+                 wholeDisplay: Bool) async -> ScreenObservation {
+        await observe(screenshot: .ifNeeded(needsScreenshot), wholeDisplay: wholeDisplay)
+    }
+
+    /// - Parameter wholeDisplay: Never crop the canvas to the front window (a screenshot the model asked for).
+    private func observe(screenshot: ScreenshotDecision, wholeDisplay: Bool) async -> ScreenObservation {
         let cancel = PerceptionCancelFlag()
         return await withTaskCancellationHandler {
-            await buildObservation(screenshot: screenshot, cancel: cancel)
+            await buildObservation(screenshot: screenshot, wholeDisplay: wholeDisplay, cancel: cancel)
         } onCancel: {
             cancel.cancel()
         }
@@ -132,7 +142,8 @@ final class PerceptionEngine: Perceiving, ElementResolving {
 
     // MARK: - Observation
 
-    private func buildObservation(screenshot decision: ScreenshotDecision, cancel: PerceptionCancelFlag) async -> ScreenObservation {
+    private func buildObservation(screenshot decision: ScreenshotDecision, wholeDisplay: Bool,
+                                  cancel: PerceptionCancelFlag) async -> ScreenObservation {
         let startNanos = DispatchTime.now().uptimeNanoseconds
         issuedObservations += 1
         let sequence = issuedObservations
@@ -155,7 +166,8 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         // The whole display, its long edge capped at the screenshot width; or just the front window at the same
         // scale, when the elements turn out to fit in it (decided after the walk).
         let displayCanvas = Canvas.fitting(display: display.frame, maxLongEdge: settings.screenshotWidth)
-        let windowCanvas = cropsToWindow ? WindowCrop.canvas(window: appState?.windowFrame, display: displayCanvas) : nil
+        let crops: Bool = cropsToWindow && !wholeDisplay
+        let windowCanvas = crops ? WindowCrop.canvas(window: appState?.windowFrame, display: displayCanvas) : nil
         let firstCanvas = windowCanvas ?? displayCanvas
         var canvas = firstCanvas
 
@@ -182,9 +194,8 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         var jpeg = await screenshot
 
         let pid = app?.processIdentifier ?? 0
-        let identities = result.elements.map { PerceptionAXIdentity(element: $0.element) }
-        let stable = idTracker.assigning(result.elements.map(\.info), identities: identities, pid: pid)
-        let chosen = WindowCrop.choose(display: displayCanvas, window: windowCanvas, elements: stable.elements)
+        let infos = result.elements.map(\.info)
+        let chosen = WindowCrop.choose(display: displayCanvas, window: windowCanvas, elements: infos)
         if chosen != canvas {
             // Something listed lies outside the window (a menu or popover over its edge): the whole display.
             canvas = chosen
@@ -200,7 +211,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             pid: app?.processIdentifier ?? 0,
             windowTitle: appState?.windowTitle,
             canvas: canvas,
-            elements: stable.elements,
+            elements: infos,
             cursor: cursor,
             screenshotJPEG: jpeg,
             runningApps: runningAppNames(target: app),
@@ -217,6 +228,12 @@ final class PerceptionEngine: Perceiving, ElementResolving {
                                                               canvas: canvas, notBefore: startNanos)
         }
         observation.captureMilliseconds = Int((DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000)
+
+        // Ids are matched against the tracker as it is now, after the last suspension point, so an overlapping
+        // look that published meanwhile is built on and never overwritten by one derived from an older state.
+        let identities = result.elements.map { PerceptionAXIdentity(element: $0.element) }
+        let stable = idTracker.assigning(infos, identities: identities, pid: pid)
+        observation.elements = stable.elements
 
         if sequence > publishedObservation {
             publishedObservation = sequence
