@@ -202,7 +202,8 @@ final class HTTPModelOpenAIConfigTests: XCTestCase {
         XCTAssertEqual(groq["reasoning_effort"] as? String, "low")
 
         let gemini = body(try request(ModelPreset.gemini.makeConfig(apiKey: key, systemPrompt: "SYS"), messages: messages))
-        XCTAssertEqual(gemini["reasoning_effort"] as? String, "none")
+        XCTAssertEqual(gemini["reasoning_effort"] as? String, "low", "gemini-3.8-flash rejects none; low is its lowest")
+        XCTAssertEqual(gemini["max_tokens"] as? Int, HTTPModelRequestPlan.reasoningOutputTokens)
         XCTAssertNil(gemini["stream_options"])
 
         var local = ModelPreset.lmstudio.makeConfig(model: "qwen3-8b", systemPrompt: "SYS")
@@ -492,7 +493,10 @@ final class HTTPModelOpenAISessionTests: XCTestCase {
 
     @discardableResult
     private func makeSession(recordEvents: Bool = true) -> HTTPModelSession {
-        let session = HTTPModelSession(configProvider: { [unowned self] in self.config }, urlSession: urlSession)
+        let session = HTTPModelSession(configProvider: { [unowned self] in self.config }, urlSession: urlSession,
+                                       effortStore: .inMemoryOnly)
+        // These tests check how one failed attempt is reported; HTTPModelRetryTests cover retries.
+        session.retryPolicy = .none
         if recordEvents { session.eventHandler = { [unowned self] in self.events.append($0) } }
         self.session = session
         return session

@@ -816,7 +816,10 @@ final class HTTPModelSessionTests: XCTestCase {
 
     @discardableResult
     private func makeSession(recordEvents: Bool = true) -> HTTPModelSession {
-        let session = HTTPModelSession(configProvider: { [unowned self] in self.config }, urlSession: urlSession)
+        let session = HTTPModelSession(configProvider: { [unowned self] in self.config }, urlSession: urlSession,
+                                       effortStore: .inMemoryOnly)
+        // These tests check how one failed attempt is reported; HTTPModelRetryTests cover retries.
+        session.retryPolicy = .none
         if recordEvents { session.eventHandler = { [unowned self] in self.events.append($0) } }
         self.session = session
         return session

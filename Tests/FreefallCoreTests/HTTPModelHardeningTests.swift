@@ -31,7 +31,9 @@ final class HTTPModelHardeningConfigTests: XCTestCase {
         let reasoning = HTTPModelRequestPlan.reasoningOutputTokens
         XCTAssertEqual(plan(config(.openai)).outputTokenLimit, reasoning, "reasoning_effort low still reasons")
         XCTAssertEqual(plan(config(.groq)).outputTokenLimit, reasoning)
-        XCTAssertEqual(plan(config(.gemini)).outputTokenLimit, 1024, "reasoning_effort none: no reasoning")
+        XCTAssertEqual(plan(config(.gemini)).outputTokenLimit, reasoning, "gemini-3.8-flash starts at low, which reasons")
+        XCTAssertEqual(plan(config(.gemini, model: "gemini-2.5-flash")).outputTokenLimit, 1024,
+                       "reasoning_effort none: no reasoning")
         XCTAssertEqual(plan(config(.gemini), disabled: [.reasoningEffort]).outputTokenLimit, reasoning,
                        "after Gemini rejected none, the model thinks at its default")
         XCTAssertEqual(plan(config(.minimax)).outputTokenLimit, 1024, "thinking disabled")
@@ -284,7 +286,10 @@ final class HTTPModelHardeningSessionTests: XCTestCase {
     }
 
     private func makeSession() -> HTTPModelSession {
-        let session = HTTPModelSession(configProvider: { [unowned self] in self.config }, urlSession: urlSession)
+        let session = HTTPModelSession(configProvider: { [unowned self] in self.config }, urlSession: urlSession,
+                                       effortStore: .inMemoryOnly)
+        // These tests check how one failed attempt is reported; HTTPModelRetryTests cover retries.
+        session.retryPolicy = .none
         session.eventHandler = { [unowned self] in self.events.append($0) }
         self.session = session
         return session

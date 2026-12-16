@@ -479,6 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     try await self.speech.start()
                     self.panel.setListening(true)
                     self.agent.prewarm()
+                    self.session.warmUp() // The session may already be running: still open the API connection.
                 } catch {
                     self.panel.setListening(false)
                     self.panel.agentError(error.localizedDescription)
