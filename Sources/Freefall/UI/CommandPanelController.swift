@@ -289,6 +289,8 @@ final class CommandPanelController: PanelPresenting {
 
     func focusInput() {
         show()
+        // The user opened it: it no longer hides by itself when Finished collapses.
+        model.autoShown = false
         if isSnapshotMode {
             // Never take the keyboard while rendering snapshots: keys meant for another app would land here.
             model.panelIsKey = true
@@ -500,6 +502,9 @@ final class CommandPanelController: PanelPresenting {
         model.errorDismissed = false
         clearSettlingTranscript()
         model.taskStartedAt = Date()
+        // A bar that is on screen when a task starts is the user's (it came back for the last task, then
+        // they used it): it must not hide itself when this task's Finished state collapses.
+        model.autoShown = false
         collapseTask?.cancel()
         collapseTask = nil
         // Typed or spoken, the task acts in the user's app: the keyboard must not stay in the panel.
@@ -519,7 +524,9 @@ final class CommandPanelController: PanelPresenting {
                 do { try await Task.sleep(for: .seconds(tick)) } catch { return }
                 guard let self else { return }
                 if !(self.model.isHovered || self.model.panelIsKey) { elapsed += tick }
-                let words = CommandBarTiming.wordCount(self.model.latestReply?.text)
+                // Reading time for what is on show: the error's message, otherwise the final reply.
+                let shown = self.model.surface == .error ? self.model.newestError?.text : self.model.latestReply?.text
+                let words = CommandBarTiming.wordCount(shown)
                 if elapsed >= CommandBarTiming.collapseDelay(words: words) { break }
             }
             guard let self else { return }

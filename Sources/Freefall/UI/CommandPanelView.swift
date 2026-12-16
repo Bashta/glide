@@ -680,15 +680,16 @@ private struct CommandBarModelMenu: View {
                 Button("Settings…") { model.onSettings() }
             } label: {
                 HStack(spacing: 3) {
-                    Text(ModelChoice.named(model.modelID).name)
+                    Text(Self.label(for: model.modelID))
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        // The name gets the full 120 pt; the chevron sits outside it.
+                        .frame(maxWidth: 120)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 7, weight: .semibold))
                 }
                 .foregroundStyle(hovered ? HierarchicalShapeStyle.secondary : .tertiary)
-                .frame(maxWidth: 120)
                 .frame(height: 28)
                 .contentShape(Rectangle())
             }
@@ -698,6 +699,17 @@ private struct CommandBarModelMenu: View {
             .fixedSize()
         }
         .help(ModelChoice.named(model.modelID).detail)
+    }
+
+    /// The model's short name without a trailing "-free" / ":free" (the tooltip and the menu still say it is
+    /// free), so long free model ids stay readable in the 120 pt label.
+    static func label(for id: String) -> String {
+        var name = ModelChoice.named(id).name
+        for suffix in ["-free", ":free"] where name.count > suffix.count && name.lowercased().hasSuffix(suffix) {
+            name.removeLast(suffix.count)
+            break
+        }
+        return name
     }
 }
 

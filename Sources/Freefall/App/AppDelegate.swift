@@ -667,6 +667,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.agentPhaseChanged(.error("limit"))
             await pause(settle)
             shot("error")
+            // Focused: the field takes the top row and the red glyph stays in the glyph column.
+            panel.focusInput()
+            await pause(settle)
+            shot("error-key")
+            panel.resignKeyFocus()
 
             panel.debugReset()
             panel.agentError("The shortcut ⌃⌥Space is used by another app. Pick another one in Settings.")
