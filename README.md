@@ -355,6 +355,11 @@ GLIDE_MINIMAX_API_KEY=... swift run Glide --bench minimax/DeepSeek-Flash
 GLIDE_OPENROUTER_API_KEY=... swift run Glide --bench openrouter/deepseek/deepseek-v4.1-flash
 swift run Glide --bench ollama/qwen3.6:27b-q4_K_M
 
+# What change lists and window crops save on a canned seven-step task (no real screen):
+# message sizes and screenshot sizes only, then latency and prompt tokens per step.
+swift run Glide --bench --frames --offline
+swift run Glide --bench opencode/deepseek-v4.1-flash-free --frames --rounds 3
+
 # List the models a provider offers (the list behind Refresh models).
 swift run Glide --list-models openrouter
 swift run Glide --list-models custom-openai --base-url http://192.168.1.20:8000/v1
