@@ -37,9 +37,13 @@ public struct UIElementInfo: Sendable, Equatable {
 
     public var isSecure: Bool { role == "AXSecureTextField" || subrole == "AXSecureTextField" }
     public var isTextInput: Bool {
-        ["AXTextField", "AXTextArea", "AXSecureTextField", "AXComboBox", "AXSearchField"].contains(role)
-            || subrole == "AXSearchField"
+        Self.textInputRoles.contains(role) || subrole == "AXSearchField"
     }
+
+    /// Roles that take typed text.
+    public static let textInputRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXSecureTextField", "AXComboBox", "AXSearchField",
+    ]
 }
 
 /// Everything the model is told about the screen at one moment.

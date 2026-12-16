@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import FreefallCore
 
 /// Accessibility helpers for the executor.
 ///
@@ -350,5 +351,85 @@ extension ActuationAX {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &ref) == .success else { return nil }
         return axElement(ref)
+    }
+}
+
+// MARK: - Focusing a field
+
+extension ActuationAX {
+    /// Asks the app to give `element` keyboard focus (`AXFocused` = true), off the main thread.
+    /// True when the app accepted the request; the caller still reads the focus back, because
+    /// accepting doesn't always mean the element got it (and AX focus never activates an app).
+    static func setFocused(_ element: AXUIElement) async -> Bool {
+        let box = ElementBox(element: element)
+        return await Task.detached(priority: .userInitiated) { () -> Bool in
+            AXUIElementSetMessagingTimeout(box.element, queryTimeout)
+            return AXUIElementSetAttributeValue(box.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+        }.value
+    }
+
+    /// How `focused` relates to `target`: the same element, inside it or around it (within
+    /// `maxHops` parents: a combo box and its inner text field), different, or unknown when no
+    /// focused element was read. The parent walks run off the main thread and stop at the window.
+    static func relation(of focused: AXUIElement?, to target: AXUIElement,
+                         maxHops: Int = 4) async -> SetFocusCheck.FocusRelation {
+        guard let focused else { return .unknown }
+        if CFEqual(focused, target) { return .same }
+        let focusedBox = ElementBox(element: focused)
+        let targetBox = ElementBox(element: target)
+        return await Task.detached(priority: .userInitiated) { () -> SetFocusCheck.FocusRelation in
+            if hasAncestor(focusedBox.element, equalTo: targetBox.element, maxHops: maxHops) { return .inside }
+            if hasAncestor(targetBox.element, equalTo: focusedBox.element, maxHops: maxHops) { return .around }
+            return .different
+        }.value
+    }
+
+    /// Whether `element` sits inside a web page (an `AXWebArea` among its parents, up to the
+    /// window). Nil when the walk couldn't finish: a read failed or it took more than `maxHops`
+    /// parents (web form fields sit deep). Callers treat nil as "maybe inside a page".
+    static func isInsideWebArea(_ element: AXUIElement, maxHops: Int = 30) async -> Bool? {
+        let box = ElementBox(element: element)
+        return await Task.detached(priority: .userInitiated) { () -> Bool? in
+            var current = box.element
+            for _ in 0..<maxHops {
+                guard let step = roleAndParent(of: current) else { return nil }
+                if step.role == "AXWebArea" { return true }
+                if step.role == kAXWindowRole || step.role == kAXApplicationRole { return false }
+                // The chain broke before reaching the window: unknown, not "outside a page".
+                guard let parent = step.parent else { return nil }
+                current = parent
+            }
+            return nil
+        }.value
+    }
+
+    /// The process that owns `element` (no round trip to the app).
+    static func pid(of element: AXUIElement) -> pid_t? {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(element, &pid) == .success ? pid : nil
+    }
+
+    /// Walks up from `element` (at most `maxHops` parents, stopping at the window) looking for
+    /// `ancestor`.
+    private static func hasAncestor(_ element: AXUIElement, equalTo ancestor: AXUIElement, maxHops: Int) -> Bool {
+        var current = element
+        for _ in 0..<maxHops {
+            guard let step = roleAndParent(of: current),
+                  step.role != kAXWindowRole, step.role != kAXApplicationRole,
+                  let parent = step.parent else { return false }
+            if CFEqual(parent, ancestor) { return true }
+            current = parent
+        }
+        return false
+    }
+
+    /// Role and parent in one round trip; nil when the element can't be read.
+    private static func roleAndParent(of element: AXUIElement) -> (role: String?, parent: AXUIElement?)? {
+        AXUIElementSetMessagingTimeout(element, queryTimeout)
+        let attributes = [kAXRoleAttribute, kAXParentAttribute] as CFArray
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success,
+              let list = values as? [AnyObject], list.count == 2 else { return nil }
+        return (role: list[0] as? String, parent: axElement(list[1]))
     }
 }
