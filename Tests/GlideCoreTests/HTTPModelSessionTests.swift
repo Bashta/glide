@@ -1483,6 +1483,49 @@ final class HTTPModelSessionTests: XCTestCase {
         XCTAssertTrue(latest.contains("#12 button"), "the newest screen is complete")
     }
 
+    func testOllamaKeepsTheFullListAChangeListBuildsOn() async throws {
+        config = ModelPreset.ollama.makeConfig(systemPrompt: "SYS")
+        let canvas = Canvas(displayFrame: CGRect(x: 0, y: 0, width: 1280, height: 800), size: CGSize(width: 1280, height: 800))
+        var elements = (1...40).map {
+            UIElementInfo(id: $0, role: "AXButton", label: "Button \($0)", frame: CGRect(x: 10, y: 18 * $0, width: 40, height: 16))
+        }
+        var memory = ScreenListMemory()
+        let full = memory.render(ScreenObservation(appName: "Safari", pid: 3, windowTitle: "W", canvas: canvas, elements: elements))
+        elements[2].label = "Pressed"
+        let change = memory.render(ScreenObservation(appName: "Safari", pid: 3, windowTitle: "W", canvas: canvas, elements: elements))
+        XCTAssertTrue(change.isChangeList)
+        server.enqueueChat(.ndjson(NDJSON.reply(["click #3\nlook\n"])), .ndjson(NDJSON.reply(["click #4\nlook\n"])),
+                           .ndjson(NDJSON.reply(["done"])))
+        let session = makeSession()
+        XCTAssertTrue(session.keepsEarlierScreens)
+        try session.send(text: TurnMessage.task("open apple.com", observation: full.text), imageJPEG: nil, priority: nil)
+        await waitForResults(1)
+        try session.send(text: TurnMessage.continuation(observation: change.text), imageJPEG: nil, priority: nil)
+        await waitForResults(2)
+        var messages = server.chatRequests[1].messages
+        var older = try XCTUnwrap(messages[1]["content"] as? String)
+        XCTAssertTrue(older.contains("#12 button"), "the full list the change list builds on is kept whole")
+        // A new full list replaces it: then the old one is compacted as before.
+        try session.send(text: TurnMessage.continuation(observation: full.text), imageJPEG: nil, priority: nil)
+        await waitForResults(3)
+        messages = server.chatRequests[2].messages
+        older = try XCTUnwrap(messages[1]["content"] as? String)
+        XCTAssertFalse(older.contains("#12 button"))
+        let middle = try XCTUnwrap(messages[3]["content"] as? String)
+        XCTAssertFalse(middle.contains("changed:"), "older change lists are compacted too")
+        XCTAssertTrue(middle.contains(HTTPModelHistory.omittedElementsNote))
+    }
+
+    func testAHistoryNearItsBudgetNoLongerKeepsEarlierScreens() async throws {
+        config?.historyTokenBudget = 400
+        let session = makeSession()
+        XCTAssertTrue(session.keepsEarlierScreens)
+        server.enqueueChat(.sse(SSE.reply(["done"])))
+        try session.send(text: String(repeating: "x", count: 900), imageJPEG: nil, priority: nil)
+        await waitForResults(1)
+        XCTAssertFalse(session.keepsEarlierScreens, "past 60% of the budget older screens may be compacted or dropped soon")
+    }
+
     // MARK: Settings helpers
 
     func testTestConnection() async throws {

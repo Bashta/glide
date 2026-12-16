@@ -210,4 +210,12 @@ public protocol ClaudeSessioning: AnyObject {
     /// Drop the conversation and continue with a fresh process (pre-warmed if possible).
     func restart(config: ClaudeLaunchConfig?) throws
     func shutdown()
+    /// Whether a full `<screen>` element list sent earlier in this conversation is still in what the model
+    /// reads on its next turn. A session that drops or compacts older turns to fit a budget says false while
+    /// it is close to doing so; then screens go out in full instead of as change lists (`ScreenListMemory`).
+    var keepsEarlierScreens: Bool { get }
+}
+
+extension ClaudeSessioning {
+    public var keepsEarlierScreens: Bool { true }
 }

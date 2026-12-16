@@ -28,6 +28,7 @@ public enum SystemPrompt {
 
     Targets: `#12` is element 12 from the latest <screen> list (preferred). `640,400` is a point in canvas pixels (same space as the screenshot and the @x,y positions in the list).
     Use only ids from the latest <screen>; never guess one. Elements marked (disabled) do nothing until enabled; you may still click one right after the command that enables it (e.g. typing into a required field). Otherwise do what enables it first. If what you need isn't listed, `look screenshot`.
+    While the window stays the same, a <screen> may list only changes: `elements: same window as the full list at 12:00:05; …`, then `changed:` and `added:` lines and `removed: #ids`. The current elements are that full list with these changes; an element keeps its id while it stays on screen.
     Elements marked (in sheet), (in dialog), (in popover) or (in menu) are on top and get clicks and keys; prefer them over a same-named control behind.
 
     Commands:

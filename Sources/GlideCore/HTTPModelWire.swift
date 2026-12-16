@@ -52,16 +52,20 @@ enum HTTPModelHistory {
     }
 
     /// Appends a user message: older screenshots become a short note (and older screens are compacted when
-    /// asked), then the blocks are appended as a new message, or merged into the last one if it is a user
-    /// message too (the previous turn failed or was interrupted before any output).
+    /// asked, except the newest full element list while a change list builds on it), then the blocks are
+    /// appended as a new message, or merged into the last one if it is a user message too (the previous turn
+    /// failed or was interrupted before any output).
     static func appendingUser(_ blocks: [HTTPChatMessage.Block], to history: [HTTPChatMessage],
                               compactOlderScreens: Bool) -> [HTTPChatMessage] {
         var result = history
+        let newHasFullList = blocks.contains { if case let .text(text) = $0 { return hasFullElementList(text) } else { return false } }
+        let spared = newHasFullList ? nil : newestFullListIndex(in: result)
         for index in result.indices where result[index].role == .user {
+            let compact = compactOlderScreens && index != spared
             result[index].blocks = result[index].blocks.map { block in
                 switch block {
                 case .jpeg: return .text(omittedScreenshotNote)
-                case let .text(text): return compactOlderScreens ? .text(compactScreens(in: text)) : block
+                case let .text(text): return compact ? .text(compactScreens(in: text)) : block
                 }
             }
         }
@@ -71,6 +75,21 @@ enum HTTPModelHistory {
             result.append(.user(blocks))
         }
         return result
+    }
+
+    /// A `<screen>` with its whole element list (not a change list, see `ScreenListMemory`).
+    static func hasFullElementList(_ text: String) -> Bool {
+        text.contains("<screen") && text.contains("\nelements:\n")
+    }
+
+    /// The index of the newest user message with a full element list.
+    static func newestFullListIndex(in history: [HTTPChatMessage]) -> Int? {
+        history.lastIndex { message in
+            message.role == .user && message.blocks.contains { block in
+                if case let .text(text) = block { return hasFullElementList(text) }
+                return false
+            }
+        }
     }
 
     /// Drops the oldest user/assistant pairs once there are more than `maxTurns` user messages, down to
@@ -94,7 +113,9 @@ enum HTTPModelHistory {
         guard estimatedTokens(history) > budgetTokens else { return history }
         var compacted = history
         if let newestUser = compacted.lastIndex(where: { $0.role == .user }) {
-            for index in compacted.indices where index < newestUser && compacted[index].role == .user {
+            // A change list in the newest message reads against the newest full list: keep that one whole.
+            let spared = newestFullListIndex(in: compacted)
+            for index in compacted.indices where index < newestUser && index != spared && compacted[index].role == .user {
                 compacted[index].blocks = compacted[index].blocks.map { block in
                     if case let .text(text) = block { return .text(compactScreens(in: text)) }
                     return block
@@ -131,7 +152,7 @@ enum HTTPModelHistory {
 
     static func estimatedTokens(_ text: String) -> Int { text.utf8.count / 3 + 1 }
 
-    /// Removes the element list, menu line and running-app list from every `<screen>` block, keeping the
+    /// Removes the element list (or change list), menu line and running-app list from every `<screen>` block, keeping the
     /// header (app, window), the results of the last commands and everything outside the block.
     static func compactScreens(in text: String) -> String {
         guard text.contains("<screen") else { return text }
@@ -163,8 +184,9 @@ enum HTTPModelHistory {
                 output.append(line)
                 continue
             }
-            let isElementLine = line.hasPrefix("#") || line == "elements:" || line.hasPrefix("menu: ")
+            let isElementLine = line.hasPrefix("#") || line.hasPrefix("elements:") || line.hasPrefix("menu: ")
                 || line.hasPrefix("running apps: ") || line.hasPrefix("… (list truncated")
+                || line == "changed:" || line == "added:" || line.hasPrefix("removed: #")
             if isElementLine {
                 if !omitted, !line.hasPrefix("running apps: ") {
                     output.append(Substring(omittedElementsNote))

@@ -12,14 +12,18 @@ import Foundation
 /// origin at the top-left of the primary display, y grows downward, units are points.
 /// This is the space used by `CGEvent` and the Accessibility API.
 public struct Canvas: Sendable, Equatable {
-    /// The display's frame in Quartz global points.
+    /// The region the canvas shows, in Quartz global points: the whole display, or for a canvas cropped to
+    /// the front window (`region == .frontWindow`, see `WindowCrop`) that window's part of it.
     public var displayFrame: CGRect
     /// The canvas size in pixels (what the model sees).
     public var size: CGSize
+    /// What the canvas covers.
+    public var region: CanvasRegion
 
-    public init(displayFrame: CGRect, size: CGSize) {
+    public init(displayFrame: CGRect, size: CGSize, region: CanvasRegion = .display) {
         self.displayFrame = displayFrame
         self.size = size
+        self.region = region
     }
 
     /// A canvas `maxWidth` pixels wide (never upscaled) with the display's aspect ratio.
@@ -28,6 +32,18 @@ public struct Canvas: Sendable, Equatable {
         let scale = display.width > 0 ? width / display.width : 1
         let height = max(1, (display.height * scale).rounded())
         return Canvas(displayFrame: display, size: CGSize(width: width, height: height))
+    }
+
+    /// A canvas whose longer edge is at most `maxLongEdge` pixels (never upscaled), with the display's aspect
+    /// ratio. The same as `fitting(display:maxWidth:)` for a landscape display; a portrait display gets the
+    /// cap on its height instead of a picture taller than it is wide.
+    public static func fitting(display: CGRect, maxLongEdge: Int) -> Canvas {
+        guard display.height > display.width, display.height > 0 else {
+            return fitting(display: display, maxWidth: maxLongEdge)
+        }
+        let height = max(1, min(CGFloat(maxLongEdge), display.height.rounded()))
+        let width = max(1, (display.width * height / display.height).rounded())
+        return fitting(display: display, maxWidth: Int(width))
     }
 
     /// Canvas pixels per screen point.
@@ -63,6 +79,14 @@ public struct Canvas: Sendable, Equatable {
     /// A placeholder used before the first observation.
     public static let unknown = Canvas(displayFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
                                        size: CGSize(width: 1280, height: 800))
+}
+
+/// What a `Canvas` covers.
+public enum CanvasRegion: Sendable, Equatable {
+    /// The whole display.
+    case display
+    /// Only the front window (see `WindowCrop`); points outside it have coordinates outside the canvas.
+    case frontWindow
 }
 
 public extension CGRect {

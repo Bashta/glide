@@ -307,6 +307,14 @@ public final class HTTPModelSession: ClaudeSessioning {
 
     /// A copy of the conversation as it will be sent next.
     var historySnapshot: [HTTPChatMessage] { history }
+
+    /// Change lists need the full element list they build on. Older screens are compacted or dropped only
+    /// once the history outgrows its budget (`HTTPModelHistory.budgeted`; the newest full list is spared from
+    /// compaction), so this turns false when the history passes 60% of the budget, well before that.
+    public var keepsEarlierScreens: Bool {
+        guard let config = configProvider() else { return true }
+        return HTTPModelHistory.estimatedTokens(history) < config.effectiveHistoryTokenBudget * 6 / 10
+    }
     var queuedTurnCount: Int { queue.count }
     var hasActiveTurn: Bool { active != nil }
 

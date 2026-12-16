@@ -3,7 +3,8 @@ import Foundation
 
 /// One UI element from the frontmost app's accessibility tree.
 public struct UIElementInfo: Sendable, Equatable {
-    /// Id the model uses (`#12`). Ids are reassigned on every observation.
+    /// Id the model uses (`#12`). The perception layer keeps an element's id from one look to the next while
+    /// it stays on screen (`ElementIDTracker`), so a compact `<screen>` can list only what changed.
     public var id: Int
     /// Raw AX role, e.g. "AXButton".
     public var role: String
@@ -207,50 +208,19 @@ public enum ObservationFormatter {
 
     /// The full `<screen>` block.
     public static func format(_ obs: ScreenObservation, feedback: [String] = []) -> String {
-        var out: [String] = []
-        let time = timeFormatter.string(from: obs.timestamp)
-        out.append("<screen time=\"\(time)\">")
-        var header = "app: \(clean(obs.appName, max: 60))"
-        if let w = obs.windowTitle, !w.isEmpty { header += "  window: \"\(clean(w, max: 80))\"" }
-        out.append(header)
-        if let note = AppNotes.note(forBundleID: obs.bundleID) {
-            out.append("app notes: " + clean(note, max: 300))
-        }
-        let cur = obs.canvas.toCanvas(obs.cursor)
-        out.append("canvas: \(Int(obs.canvas.size.width))x\(Int(obs.canvas.size.height))  cursor: \(Int(cur.x.rounded())),\(Int(cur.y.rounded()))")
-
-        if obs.screenshotJPEG != nil {
-            out.append("screenshot: attached (same coordinate space as the canvas)")
-        }
-        if !obs.accessibilityAvailable {
-            out.append("elements: unavailable (Accessibility permission missing) — use screenshot coordinates")
-        } else {
-            let menu = obs.elements.filter(\.isMenuBarItem)
-            if !menu.isEmpty {
-                out.append("menu: " + menu.map { "#\($0.id) \(clean($0.label, max: 24))" }.joined(separator: "  "))
-            }
-            let rest = obs.elements.filter { !$0.isMenuBarItem }
-            out.append(contentsOf: layerHeaders(rest))
-            if rest.isEmpty {
-                out.append("elements: none found — use a screenshot (`look screenshot`) and click by coordinates")
-            } else {
-                out.append("elements:")
-                // When everything is in one layer (a dialog window), there's nothing behind to tell it from.
-                let showLayer = rest.contains { $0.layer == nil } || Set(rest.map(\.layer)).count > 1
-                for e in rest { out.append(line(for: e, canvas: obs.canvas, showLayer: showLayer)) }
-                if obs.truncated { out.append("… (list truncated; scroll or take a screenshot to see more)") }
-            }
-        }
-        if !obs.runningApps.isEmpty {
-            out.append("running apps: " + obs.runningApps.prefix(30).map { clean($0, max: 60) }.joined(separator: ", "))
-        }
-        if !feedback.isEmpty {
-            out.append("results of your last commands:")
-            for f in feedback.suffix(12) { out.append("- " + clean(f, max: 200)) }
-        }
-        out.append("</screen>")
-        return out.joined(separator: "\n")
+        let parts = ScreenParts(obs)
+        return parts.assemble(body: parts.fullBody, feedback: feedback)
     }
+
+    /// The `canvas:` line. A canvas cropped to the front window says so, since the screenshot shows only it.
+    static func canvasLine(_ obs: ScreenObservation) -> String {
+        let cur = obs.canvas.toCanvas(obs.cursor)
+        let size = "\(Int(obs.canvas.size.width))x\(Int(obs.canvas.size.height))"
+        let region = obs.canvas.region == .frontWindow ? " (the front window; 0,0 is its top-left corner)" : ""
+        return "canvas: \(size)\(region)  cursor: \(Int(cur.x.rounded())),\(Int(cur.y.rounded()))"
+    }
+
+    static func timeString(_ date: Date) -> String { timeFormatter.string(from: date) }
 
     /// Makes screen text (labels, values, titles, app names, feedback) safe to quote on one line:
     /// every line break, control character and run of spaces becomes a single space, `"` becomes `'`,

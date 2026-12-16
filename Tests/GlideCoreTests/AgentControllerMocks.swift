@@ -8,6 +8,7 @@ final class MockSession: ClaudeSessioning {
     var terminationHandler: ((String?) -> Void)?
     var isRunning = false
     var startError: Error?
+    var keepsEarlierScreens = true
     private(set) var sent: [(text: String, image: Data?)] = []
     private(set) var interrupts = 0
     private(set) var restarts = 0

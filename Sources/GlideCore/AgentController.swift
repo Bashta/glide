@@ -72,6 +72,10 @@ public final class AgentController: ActionExecutorDelegate {
     private var doneRefusals = 0
     /// The last instant scroll, so "again" can repeat it.
     private var lastInstantScroll: (at: Date, dy: Int)?
+    /// The full element list the model last saw, so later screens can go out as change lists.
+    private var screenLists = ScreenListMemory()
+    /// The next screen goes out with its full element list (after the user took over).
+    private var nextScreenInFull = false
 
     // MARK: CLI turn bookkeeping
     //
@@ -124,6 +128,9 @@ public final class AgentController: ActionExecutorDelegate {
     /// An app being opened or brought to the front can take longer.
     var settleCapAfterOpen: Duration = .milliseconds(1500)
     static let maxFailedTurns = 3
+    /// Past this conversation size every screen goes out in full: a CLI may compact the conversation as it
+    /// nears its context window, and a change list must never build on a full list that was summarized away.
+    static let changeListTokenLimit = 100_000
     /// The bundle id of the app that would get an instant command's keys: nil when unknown or when
     /// Glide itself is in front, so app-specific shortcuts go to the model. The app sets it.
     public var frontmostBundleID: @MainActor () -> String? = { nil }
@@ -239,6 +246,8 @@ public final class AgentController: ActionExecutorDelegate {
         steerAwaitsInterruptedResult = false
         steerTimeoutTask?.cancel()
         steerTimeoutTask = nil
+        // The interrupted turn may not have been kept whole: the screen after the takeover goes out in full.
+        nextScreenInFull = true
         phase = .paused
     }
 
@@ -714,20 +723,32 @@ public final class AgentController: ActionExecutorDelegate {
                                   cap: opensApp ? settleCapAfterOpen : settleCap)
     }
 
+    /// The `<screen>` block for `observation`: the full element list, or a change list against the full list
+    /// the model last saw (see `ScreenListMemory`). A new task or instruction, a format reminder and the
+    /// screen after a failed or refused step (`forceFull`) always carry the full list.
+    private func screenText(_ observation: ScreenObservation, feedback: [String], forceFull: Bool) -> String {
+        let full = forceFull || nextScreenInFull
+        nextScreenInFull = false
+        let visible = session.keepsEarlierScreens && contextTokens < Self.changeListTokenLimit
+        return screenLists.render(observation, feedback: feedback, forceFull: full, baseVisible: visible).text
+    }
+
     private func send(_ outgoing: Outgoing, observation: ScreenObservation, perceptionMs: Int, settleMs: Int? = nil) {
         let text: String
         switch outgoing {
         case .task:
             guard let instruction = unsentTaskInstruction else { return }
             lastScreenFingerprint = ScreenFingerprint.of(observation)
-            let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback())
+            let screen = screenText(observation, feedback: executor.takeFeedback(), forceFull: true)
             text = TurnMessage.task(instruction, observation: screen)
         case .steer:
             guard let instruction = pendingSteer else { return }
             lastScreenFingerprint = ScreenFingerprint.of(observation)
-            let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback())
+            let screen = screenText(observation, feedback: executor.takeFeedback(), forceFull: true)
             text = TurnMessage.steer(instruction, observation: screen)
         case let .continuation(extraFeedback):
+            // A step failed or was refused: the model may have misread the screen, so it gets the whole list.
+            let stepFailed = drainedFailure != nil
             if let failure = drainedFailure, failedTurnsExhausted(failure, observation: observation) {
                 pendingBatch = []
                 ui.agentSaid("I stopped: commands kept failing. The last one, “\(failure.command)”, failed: \(failure.error)")
@@ -741,18 +762,20 @@ public final class AgentController: ActionExecutorDelegate {
                 finishTask()
                 return
             }
-            let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback() + extraFeedback + progress.notes)
+            let feedback = executor.takeFeedback() + extraFeedback + progress.notes
+            let screen = screenText(observation, feedback: feedback, forceFull: stepFailed)
             text = TurnMessage.continuation(observation: screen)
         case let .formatReminder(problems):
             // The next batch acts on this screen: the done check and the settle compare with it.
             lastScreenFingerprint = ScreenFingerprint.of(observation)
-            let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback())
+            let screen = screenText(observation, feedback: executor.takeFeedback(), forceFull: true)
             text = TurnMessage.formatReminder(observation: screen, problems: problems)
         }
 
         do {
             try session.send(text: text, imageJPEG: observation.screenshotJPEG, priority: nil)
         } catch {
+            screenLists.reset() // The model never got this screen.
             fail(with: error)
             return
         }
@@ -1227,6 +1250,8 @@ public final class AgentController: ActionExecutorDelegate {
     /// Forget the turn counters of the previous CLI process (after a restart or exit). Callers only
     /// do this while no task is mid-flight (it is ending, or a new one is starting).
     private func resetConversation() {
+        screenLists.reset()
+        nextScreenInFull = false
         conversationTurns = 0
         contextTokens = 0
         lastTaskHitStepLimit = false
