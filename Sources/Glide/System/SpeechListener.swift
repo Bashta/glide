@@ -1,5 +1,7 @@
 import AVFoundation
 import Foundation
+import GlideCore
+import os
 import Speech
 
 /// Errors thrown by `SpeechListener.start()`.
@@ -9,6 +11,7 @@ enum SpeechListenerError: LocalizedError {
     case microphoneDenied
     case microphoneRestricted
     case recognizerUnavailable(language: String)
+    case speechModelUnavailable(language: String, detail: String)
     case noInputDevice
     case audioEngineFailed(String)
 
@@ -24,6 +27,8 @@ enum SpeechListenerError: LocalizedError {
             return "Microphone access is restricted on this Mac (for example by Screen Time or a configuration profile)."
         case .recognizerUnavailable(let language):
             return "Speech recognition for \(language) isn't available right now. Check your internet connection, or download the language under System Settings > Keyboard > Dictation."
+        case .speechModelUnavailable(let language, let detail):
+            return "Couldn't download Apple's speech model for \(language) (\(detail)). Check your internet connection and try again."
         case .noInputDevice:
             return "No microphone was found. Connect one or choose an input device in System Settings > Sound."
         case .audioEngineFailed(let detail):
@@ -32,17 +37,35 @@ enum SpeechListenerError: LocalizedError {
     }
 }
 
+/// A source of live words for the current utterance. All calls and callbacks are on the main actor.
+@MainActor
+protocol LiveSpeechEngine: AnyObject {
+    /// The current utterance's text so far (replaces the previous value).
+    var onText: ((String) -> Void)? { get set }
+    /// Recognition can't continue; listening stops with this message.
+    var onFailure: ((String) -> Void)? { get set }
+    /// Starts taking audio from `sink`. Called again with a new sink after the audio engine restarts.
+    func attach(_ sink: SpeechAudioSink)
+    /// The words so far were sent: start the next utterance with no text.
+    func startNextUtterance()
+    func end()
+}
+
 /// Live dictation that commits on short pauses.
 ///
-/// One `AVAudioEngine` input tap runs for the whole listening session and feeds whichever
-/// `SFSpeechAudioBufferRecognitionRequest` is current. Words are reported through `onPartial`
-/// as they arrive; once no new words have arrived for `AppSettings.voiceCommitPause` seconds,
-/// the text so far goes to `onUtterance` and a fresh recognition task starts immediately, so
-/// the user can keep talking while Glide already works on the first part.
+/// One `AVAudioEngine` input tap runs for the whole listening session. Its audio feeds the live
+/// recognizer (Apple's SpeechAnalyzer on macOS 26 and later, `SFSpeechRecognizer` before that or when
+/// SpeechAnalyzer has no model for the language), whose words are reported through `onPartial` as they
+/// arrive. Once no new words have arrived for `AppSettings.voiceCommitPause` seconds, the utterance is
+/// committed and the recognizer starts on the next one immediately, so the user can keep talking while
+/// Glide already works on the first part.
 ///
-/// Recognition tasks are also replaced transparently (keeping the words heard so far) when a
-/// task ends on its own, fails with a recoverable error, or nears the ~1 minute per-task
-/// limit. Audio route changes restart the engine. All callbacks run on the main actor.
+/// With "Best" voice accuracy the tap also keeps the last 35 s of audio; a committed utterance's audio
+/// is transcribed again by Cohere Transcribe 2.0 Nano on this Mac (`VoiceModelStore`) and that text goes
+/// to `onUtterance`, unless the model isn't ready, takes longer than
+/// `FinalTranscriptDecision.deadline`, or returns something implausible: then Apple's text does.
+/// Utterances are delivered in the order they were spoken. Audio route changes restart the engine.
+/// All callbacks run on the main actor.
 @MainActor
 final class SpeechListener: SpeechListening {
 
@@ -54,16 +77,6 @@ final class SpeechListener: SpeechListening {
     private(set) var isListening = false
 
     private enum Tuning {
-        /// Look for a quiet moment to replace the task after this long...
-        static let rotationAfter: TimeInterval = 50
-        /// ...and replace it regardless after this long (the service caps tasks at about a minute).
-        static let forcedRotationAfter: TimeInterval = 57
-        /// A task that fails this soon without producing any text counts as a rapid failure.
-        static let rapidFailureWindow: TimeInterval = 1.0
-        /// After this many rapid failures in a row, give up and report the error.
-        static let maxRapidFailures = 4
-        /// After this many rapid failures with on-device recognition, retry with server recognition.
-        static let onDeviceFallbackFailures = 2
         static let engineRestartAttempts = 4
         static let engineRestartDelay: Duration = .milliseconds(300)
         /// Lower bound for the commit pause, whatever the setting says.
@@ -75,47 +88,39 @@ final class SpeechListener: SpeechListening {
     }
 
     private let settings: AppSettings
+    private let voiceModel: VoiceModelStore
+    private let log = Logger(subsystem: "app.glide", category: "speech")
     private let engine = AVAudioEngine()
 
-    private var recognizer: SFSpeechRecognizer?
+    private var recognizer: LiveSpeechEngine?
     private var audioSink: SpeechAudioSink?
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    // nonisolated(unsafe) only so `deinit` can clean these up; all other access is on the main actor.
-    nonisolated(unsafe) private var task: SFSpeechRecognitionTask?
+    /// Records audio for the on-device model; nil when Apple's text is used anyway.
+    private var recorder: UtteranceRecorder?
+    /// The on-device model's language for this session (nil: Apple's text).
+    private var modelLanguage: String?
     nonisolated(unsafe) private var configurationObserver: NSObjectProtocol?
 
-    /// Identifies the current recognition task. Bumped whenever a task is replaced or listening
-    /// stops, so late callbacks from abandoned tasks are ignored.
-    private var generation = 0
     /// Bumped by `start()` and `stop()` so an earlier `start()` still awaiting authorization gives up.
     private var startToken = 0
-    /// Cleared if on-device recognition keeps failing (e.g. the language model isn't downloaded).
-    private var preferOnDevice = true
-    private var taskStartedAt: TimeInterval = 0
-    private var taskHasResult = false
-    private var rapidFailures = 0
 
-    /// Words from earlier tasks in this utterance (kept across transparent restarts).
-    private var carriedText = ""
-    /// The current task's latest transcription.
-    private var taskText = ""
+    /// The current utterance's text from the live recognizer.
+    private var uncommittedText = ""
     private var lastDeliveredPartial = ""
     /// `uncommittedText` reduced to letters and digits; only changes here count as new speech.
     private var lastNormalizedText = ""
 
+    /// The newest committed utterance still waiting for the on-device model; later ones wait for it.
+    private var deliveryTail: Task<Void, Never>?
+
     private var commitTimer: Task<Void, Never>?
-    private var rotationTimer: Task<Void, Never>?
-    private var restartTimer: Task<Void, Never>?
     private var engineRestartTimer: Task<Void, Never>?
 
-    init(settings: AppSettings) {
+    init(settings: AppSettings, voiceModel: VoiceModelStore) {
         self.settings = settings
+        self.voiceModel = voiceModel
     }
 
     deinit {
-        // The engine stops when it is deallocated; the recognition task would otherwise run on
-        // until the service times it out.
-        task?.cancel()
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
     }
 
@@ -142,31 +147,44 @@ final class SpeechListener: SpeechListening {
         }
         guard token == startToken, !isListening, !Task.isCancelled else { return }
 
-        let recognizer = try makeRecognizer()
-        try startAudioEngine()
+        let modelLanguage = settings.voiceModelLanguage
+        // Download, compile and warm the model in the background; until it's ready Apple's text is sent.
+        if modelLanguage != nil { voiceModel.prepare() }
+
+        let recognizer = try await makeRecognizer(locale: settings.speechLocale)
+        guard token == startToken, !isListening, !Task.isCancelled else {
+            recognizer.end()
+            return
+        }
+        let recorder = modelLanguage == nil ? nil : UtteranceRecorder()
+        self.recorder = recorder
+        self.modelLanguage = modelLanguage
+        do {
+            try startAudioEngine()
+        } catch {
+            recognizer.end()
+            self.recorder = nil
+            throw error
+        }
+        recorder?.restart()
 
         self.recognizer = recognizer
-        preferOnDevice = true
-        rapidFailures = 0
         isListening = true
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.restartAudioEngine(attempt: 1) }
         }
-        beginRecognitionTask()
+        connect(recognizer)
     }
 
     func stop() {
         startToken &+= 1
         guard isListening else { return }
         isListening = false
-        generation &+= 1
 
-        for timer in [commitTimer, rotationTimer, restartTimer, engineRestartTimer] { timer?.cancel() }
+        for timer in [commitTimer, engineRestartTimer] { timer?.cancel() }
         commitTimer = nil
-        rotationTimer = nil
-        restartTimer = nil
         engineRestartTimer = nil
 
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
@@ -174,13 +192,11 @@ final class SpeechListener: SpeechListening {
 
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
-        audioSink?.setRequest(nil)
-        audioSink = nil
-        request?.endAudio()
-        task?.cancel()
-        request = nil
-        task = nil
+        recognizer?.end()
         recognizer = nil
+        audioSink?.setConsumer(nil)
+        audioSink = nil
+        recorder = nil
 
         let hadPartial = !lastDeliveredPartial.isEmpty
         resetTranscript()
@@ -192,21 +208,62 @@ final class SpeechListener: SpeechListening {
     /// the user turns the microphone off, so words spoken just before aren't lost.
     func stopAndCommit() {
         let pending = isListening ? uncommittedText : ""
+        let audio = isListening && !pending.isEmpty ? recorder?.takeUtterance() : nil
+        let language = modelLanguage
         stop()
-        if !pending.isEmpty { onUtterance?(pending) }
+        if !pending.isEmpty { deliver(appleText: pending, audio: audio, language: language) }
     }
 
     // MARK: - Setup
 
-    private func makeRecognizer() throws -> SFSpeechRecognizer {
-        let identifier = settings.voiceLocale.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preferred = identifier.isEmpty ? Locale.current : Locale(identifier: identifier)
-        let candidates = [SFSpeechRecognizer(locale: preferred), SFSpeechRecognizer(locale: Locale(identifier: "en-US"))]
-        if let recognizer = candidates.compactMap({ $0 }).first(where: \.isAvailable) {
-            return recognizer
+    /// SpeechAnalyzer when it can serve the language now (macOS 26+), else `SFSpeechRecognizer`. If
+    /// SpeechAnalyzer's model for the language is missing it downloads in the background for next time;
+    /// only when no `SFSpeechRecognizer` is available either does listening wait for that download.
+    private func makeRecognizer(locale: Locale) async throws -> LiveSpeechEngine {
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            do {
+                if let analyzer = try await AnalyzerSpeechEngine.make(locale: locale, waitForModel: false) {
+                    return analyzer
+                }
+            } catch {
+                log.error("SpeechAnalyzer unavailable, using SFSpeechRecognizer: \(error.localizedDescription, privacy: .public)")
+            }
         }
-        let language = Locale.current.localizedString(forIdentifier: preferred.identifier) ?? preferred.identifier
-        throw SpeechListenerError.recognizerUnavailable(language: language)
+        #endif
+        do {
+            return LegacySpeechEngine(recognizer: try LegacySpeechEngine.makeRecognizer(locale: locale))
+        } catch {
+            #if compiler(>=6.2)
+            if #available(macOS 26, *),
+               let analyzer = try await AnalyzerSpeechEngine.make(locale: locale, waitForModel: true) {
+                return analyzer
+            }
+            #endif
+            throw error
+        }
+    }
+
+    private func connect(_ recognizer: LiveSpeechEngine) {
+        recognizer.onText = { [weak self] text in self?.recognized(text) }
+        recognizer.onFailure = { [weak self] message in self?.recognizerFailed(message) }
+        if let audioSink { recognizer.attach(audioSink) }
+    }
+
+    /// SpeechAnalyzer stopped: carry on with `SFSpeechRecognizer` (keeping the words heard so far) if
+    /// there is one, else stop listening.
+    private func recognizerFailed(_ message: String) {
+        guard isListening else { return }
+        log.error("Live recognition failed: \(message, privacy: .public)")
+        guard !(recognizer is LegacySpeechEngine),
+              let fallback = try? LegacySpeechEngine.makeRecognizer(locale: settings.speechLocale) else {
+            fail(with: message)
+            return
+        }
+        recognizer?.end()
+        let replacement = LegacySpeechEngine(recognizer: fallback, carriedText: uncommittedText)
+        recognizer = replacement
+        connect(replacement)
     }
 
     /// Installs the input tap (with a fresh sink) and starts the engine.
@@ -215,7 +272,7 @@ final class SpeechListener: SpeechListening {
         let format = input.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else { throw SpeechListenerError.noInputDevice }
 
-        let sink = SpeechAudioSink(levelHandler: Self.levelHandler(for: self))
+        let sink = SpeechAudioSink(recorder: recorder, levelHandler: Self.levelHandler(for: self))
         input.removeTap(onBus: 0)
         // nil format: tap in the bus's current format, which avoids a format-mismatch exception
         // if the device changes between reading the format and installing the tap.
@@ -239,12 +296,11 @@ final class SpeechListener: SpeechListening {
 
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
-        audioSink?.setRequest(nil)
+        audioSink?.setConsumer(nil)
         audioSink = nil
         do {
             try startAudioEngine()
-            // The audio format may have changed; give recognition a fresh request in the new format.
-            carryOverAndRestartTask()
+            if let audioSink { recognizer?.attach(audioSink) }
         } catch {
             guard attempt < Tuning.engineRestartAttempts else {
                 fail(with: Self.message(for: error))
@@ -259,65 +315,12 @@ final class SpeechListener: SpeechListening {
         }
     }
 
-    // MARK: - Recognition tasks
+    // MARK: - Live words
 
-    /// Replaces the current recognition task with a fresh one fed by the running tap.
-    private func beginRecognitionTask() {
-        restartTimer?.cancel()
-        restartTimer = nil
-        rotationTimer?.cancel()
-        rotationTimer = nil
-        guard isListening, let recognizer else { return }
-
-        generation &+= 1
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.requiresOnDeviceRecognition = preferOnDevice && recognizer.supportsOnDeviceRecognition
-        request.addsPunctuation = true
-        request.taskHint = .dictation
-
-        let previousRequest = self.request
-        let previousTask = self.task
-        // Point the tap at the new request before tearing down the old one so no audio is dropped.
-        audioSink?.setRequest(request)
-        self.request = request
-        self.task = recognizer.recognitionTask(with: request,
-                                               resultHandler: Self.resultHandler(for: self, generation: generation))
-        previousRequest?.endAudio()
-        previousTask?.cancel()
-
-        taskText = ""
-        taskStartedAt = ProcessInfo.processInfo.systemUptime
-        taskHasResult = false
-        scheduleRotation()
-    }
-
-    /// Starts a new task without committing: what was heard so far is kept and prefixed to the
-    /// new task's text, so the restart is invisible to the user. A pending commit stays scheduled.
-    private func carryOverAndRestartTask() {
-        carriedText = uncommittedText
-        taskText = ""
-        beginRecognitionTask()
-    }
-
-    private func handleRecognition(generation: Int, text: String?, isFinal: Bool, failure: SpeechTaskFailure?) {
-        guard isListening, generation == self.generation else { return }
-        if let text {
-            taskHasResult = true
-            rapidFailures = 0
-            updateTaskText(text)
-            guard isListening else { return } // A callback may have stopped listening.
-        }
-        if isFinal {
-            carryOverAndRestartTask()
-        } else if let failure {
-            handleTaskFailure(failure)
-        }
-    }
-
-    private func updateTaskText(_ text: String) {
-        taskText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let full = uncommittedText
+    private func recognized(_ text: String) {
+        guard isListening else { return }
+        let full = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        uncommittedText = full
         if full != lastDeliveredPartial {
             lastDeliveredPartial = full
             onPartial?(full)
@@ -335,60 +338,15 @@ final class SpeechListener: SpeechListening {
         }
     }
 
-    private func handleTaskFailure(_ failure: SpeechTaskFailure) {
-        let age = ProcessInfo.processInfo.systemUptime - taskStartedAt
-        if !taskHasResult && age < Tuning.rapidFailureWindow {
-            rapidFailures += 1
-        } else {
-            rapidFailures = 0
-        }
-
-        let onDevice = request?.requiresOnDeviceRecognition == true
-        if onDevice && (failure.isOnDeviceModelProblem || rapidFailures >= Tuning.onDeviceFallbackFailures) {
-            // Give server recognition a full set of attempts of its own.
-            preferOnDevice = false
-            rapidFailures = 0
-        } else if failure.isFatal
-                    || rapidFailures >= Tuning.maxRapidFailures
-                    || SFSpeechRecognizer.authorizationStatus() != .authorized
-                    || recognizer?.isAvailable != true {
-            fail(with: "Speech recognition stopped: \(failure.message)")
-            return
-        }
-
-        // Recoverable (no speech for a while, a dropped connection, ...): restart, keeping the
-        // words heard so far, and back off a little if failures keep coming.
-        carriedText = uncommittedText
-        taskText = ""
-        let delay = Double(max(0, rapidFailures - 1)) * 0.25
-        guard delay > 0 else {
-            beginRecognitionTask()
-            return
-        }
-        audioSink?.setRequest(nil)
-        restartTimer?.cancel()
-        restartTimer = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else { return }
-            self?.beginRecognitionTask()
-        }
-    }
-
-    // MARK: - Commit and rotation
-
-    private var uncommittedText: String {
-        if carriedText.isEmpty { return taskText }
-        if taskText.isEmpty { return carriedText }
-        return carriedText + " " + taskText
-    }
+    // MARK: - Commit
 
     private func scheduleCommit() {
         commitTimer?.cancel()
         let pause = max(Tuning.minimumCommitPause, settings.voiceCommitPause)
         commitTimer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(pause))
-            // Partial results lag the audio. If the microphone still hears speech, the user has
-            // started the next words and committing now would cut them; wait for their partials
+            // Live results lag the audio. If the microphone still hears speech, the user has
+            // started the next words and committing now would cut them; wait for their words
             // (which reschedule this timer) or for real quiet.
             let holdUntil = ProcessInfo.processInfo.systemUptime + Tuning.maxCommitHold
             while !Task.isCancelled, ProcessInfo.processInfo.systemUptime < holdUntil, self?.isHearingSpeech == true {
@@ -409,40 +367,67 @@ final class SpeechListener: SpeechListening {
         guard isListening else { return }
         let text = uncommittedText
         guard !text.isEmpty else { return }
+        let audio = recorder?.takeUtterance()
         resetTranscript()
-        beginRecognitionTask()
-        onUtterance?(text)
-        onPartial?("")
+        recognizer?.startNextUtterance()
+        deliver(appleText: text, audio: audio, language: modelLanguage)
     }
 
-    /// Replaces the task before the service's per-task limit, preferably while the user is quiet
-    /// so no words are cut; forced shortly before the limit.
-    private func scheduleRotation() {
-        rotationTimer = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(Tuning.rotationAfter))
-            while !Task.isCancelled {
-                guard let rotate = self?.shouldRotateTask else { return }
-                if rotate {
-                    self?.carryOverAndRestartTask()
-                    return
-                }
-                try? await Task.sleep(for: .seconds(1))
+    /// Sends a committed utterance: with Apple's text at once, or after asking the on-device model
+    /// (at most `FinalTranscriptDecision.deadline`). Keeps the order utterances were spoken in.
+    private func deliver(appleText: String, audio: [Float]?, language: String?) {
+        guard let language else {
+            if deliveryTail == nil {
+                emitUtterance(appleText) // Nothing pending: send synchronously, as before.
+            } else {
+                enqueueDelivery { appleText }
             }
+            return
+        }
+        let seconds = Double(audio?.count ?? 0) / Double(UtteranceRecorder.sampleRate)
+        let voiceModel = self.voiceModel
+        let log = self.log
+        enqueueDelivery {
+            let outcome: ModelTranscriptOutcome
+            if let audio {
+                outcome = await voiceModel.transcribe(audio, language: language)
+            } else {
+                outcome = .audioUnavailable
+            }
+            let choice = FinalTranscriptDecision.choose(apple: appleText, model: outcome, audioSeconds: seconds)
+            if let reason = choice.fallbackReason {
+                log.info("Voice: sent Apple's text (\(reason, privacy: .public))")
+            }
+            return choice.text
         }
     }
 
-    /// A forced rotation can drop the last fraction of a second of audio the old task hadn't
-    /// transcribed yet, which is why a quiet moment is preferred.
-    private var shouldRotateTask: Bool {
-        let age = ProcessInfo.processInfo.systemUptime - taskStartedAt
-        return age >= Tuning.forcedRotationAfter || (uncommittedText.isEmpty && !isHearingSpeech)
+    /// Works out an utterance's text (which may wait for the model) and sends it after every earlier one.
+    private func enqueueDelivery(_ text: @escaping @MainActor () async -> String) {
+        let previous = deliveryTail
+        let task = Task { @MainActor [weak self] in
+            let final = await text()
+            await previous?.value
+            self?.emitUtterance(final)
+        }
+        deliveryTail = task
+        Task { @MainActor [weak self] in
+            await task.value
+            if self?.deliveryTail == task { self?.deliveryTail = nil }
+        }
+    }
+
+    private func emitUtterance(_ text: String) {
+        guard !text.isEmpty else { return }
+        onUtterance?(text)
+        // The panel clears the live words when an utterance arrives: show what's been said since.
+        onPartial?(isListening ? lastDeliveredPartial : "")
     }
 
     private func resetTranscript() {
         commitTimer?.cancel()
         commitTimer = nil
-        carriedText = ""
-        taskText = ""
+        uncommittedText = ""
         lastDeliveredPartial = ""
         lastNormalizedText = ""
     }
@@ -464,7 +449,7 @@ final class SpeechListener: SpeechListening {
     // MARK: - Callback factories
     //
     // Built in nonisolated contexts so the closures don't inherit main-actor isolation: the tap
-    // runs on an audio thread, and recognition results arrive on the recognizer's queue.
+    // runs on an audio thread.
 
     nonisolated private static func tapBlock(feeding sink: SpeechAudioSink) -> AVAudioNodeTapBlock {
         { buffer, _ in sink.consume(buffer) }
@@ -475,148 +460,5 @@ final class SpeechListener: SpeechListening {
             // SpeechAudioSink always calls this on the main queue.
             MainActor.assumeIsolated { listener?.deliverLevel(level) }
         }
-    }
-
-    nonisolated private static func resultHandler(
-        for listener: SpeechListener, generation: Int
-    ) -> (SFSpeechRecognitionResult?, Error?) -> Void {
-        { [weak listener] result, error in
-            guard let listener else { return }
-            let text = result?.bestTranscription.formattedString
-            let isFinal = result?.isFinal ?? false
-            let failure = error.map { SpeechTaskFailure($0 as NSError) }
-            let deliver: @MainActor @Sendable () -> Void = {
-                listener.handleRecognition(generation: generation, text: text, isFinal: isFinal, failure: failure)
-            }
-            // The recognizer's queue is the main queue by default; avoid an extra hop when it is.
-            if Thread.isMainThread {
-                MainActor.assumeIsolated(deliver)
-            } else {
-                DispatchQueue.main.async { MainActor.assumeIsolated(deliver) }
-            }
-        }
-    }
-}
-
-/// A recognition error reduced to plain values that can cross threads.
-private struct SpeechTaskFailure: Sendable {
-    let domain: String
-    let code: Int
-    let message: String
-
-    init(_ error: NSError) {
-        domain = error.domain
-        code = error.code
-        message = error.localizedDescription
-    }
-
-    /// Siri and Dictation are turned off in System Settings; retrying can't help.
-    var isFatal: Bool { domain == "kLSRErrorDomain" && code == 201 }
-
-    /// The on-device speech model is missing or failed to load; server recognition may still work.
-    var isOnDeviceModelProblem: Bool { domain == "kLSRErrorDomain" && (code == 102 || code == 300) }
-}
-
-/// Bridges the audio tap thread and the main actor: holds the request the tap currently feeds,
-/// turns captured buffers into a smoothed 0...1 input level at about 20 Hz, and keeps a simple
-/// voice-activity signal (energy well above an adaptive noise floor).
-private final class SpeechAudioSink: @unchecked Sendable {
-    /// Seconds between level updates.
-    private static let levelInterval: TimeInterval = 0.05
-    /// How far above the noise floor (on the 0...1 level scale, ~7.5 dB) counts as voice.
-    private static let voiceMargin: Float = 0.15
-    /// Per-window rate at which the noise floor creeps up toward louder steady noise.
-    private static let noiseFloorRise: Float = 0.01
-
-    private let levelHandler: @Sendable (Float) -> Void
-    private let lock = NSLock()
-    // Guarded by `lock`.
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var smoothedLevel: Float = 0
-    private var lastLevelDue: TimeInterval = 0
-    private var noiseFloor: Float?
-    private var lastVoiceTime: TimeInterval = -.infinity
-
-    init(levelHandler: @escaping @Sendable (Float) -> Void) {
-        self.levelHandler = levelHandler
-    }
-
-    func setRequest(_ request: SFSpeechAudioBufferRecognitionRequest?) {
-        lock.lock()
-        self.request = request
-        lock.unlock()
-    }
-
-    /// True if a buffer within the last `interval` seconds contained voice-level energy.
-    func heardVoice(within interval: TimeInterval) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return ProcessInfo.processInfo.systemUptime - lastVoiceTime < interval
-    }
-
-    /// Called on the tap's thread for every captured buffer.
-    func consume(_ buffer: AVAudioPCMBuffer) {
-        let windows = Self.windowLevels(of: buffer)
-        let now = ProcessInfo.processInfo.systemUptime
-        var updates: [(delay: TimeInterval, level: Float)] = []
-
-        lock.lock()
-        let request = self.request
-        // macOS usually delivers ~100 ms buffers; each is split into 50 ms windows whose levels
-        // are spread out over time, so the meter moves at ~20 Hz instead of ~10 Hz.
-        for (index, raw) in windows.enumerated() {
-            // The floor follows quiet windows down at once and louder steady noise up slowly.
-            let floor = noiseFloor.map { raw < $0 ? raw : $0 + (raw - $0) * Self.noiseFloorRise } ?? raw
-            noiseFloor = floor
-            if raw > floor + Self.voiceMargin { lastVoiceTime = now }
-            // Fast attack, slower release: the meter jumps with speech and settles gently.
-            smoothedLevel += (raw - smoothedLevel) * (raw > smoothedLevel ? 0.6 : 0.25)
-            let due = now + Double(index) * Self.levelInterval
-            if due - lastLevelDue >= Self.levelInterval * 0.9 {
-                lastLevelDue = due
-                updates.append((due - now, smoothedLevel))
-            }
-        }
-        lock.unlock()
-
-        request?.append(buffer)
-
-        let handler = levelHandler
-        for update in updates {
-            let level = update.level
-            if update.delay <= 0 {
-                DispatchQueue.main.async { handler(level) }
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + update.delay) { handler(level) }
-            }
-        }
-    }
-
-    /// RMS level of each ~50 ms window of the first channel, mapped to 0...1.
-    private static func windowLevels(of buffer: AVAudioPCMBuffer) -> [Float] {
-        guard let channels = buffer.floatChannelData, buffer.format.channelCount > 0 else { return [] }
-        let frames = Int(buffer.frameLength)
-        guard frames > 0 else { return [] }
-        let samples = channels[0]
-        let windowFrames = max(1, Int(buffer.format.sampleRate * levelInterval))
-
-        var levels: [Float] = []
-        levels.reserveCapacity(frames / windowFrames + 1)
-        var start = 0
-        while start < frames {
-            let end = min(frames, start + windowFrames)
-            var sumOfSquares: Float = 0
-            for i in start..<end { sumOfSquares += samples[i] * samples[i] }
-            levels.append(normalizedLevel(rms: (sumOfSquares / Float(end - start)).squareRoot()))
-            start = end
-        }
-        return levels
-    }
-
-    /// Maps RMS amplitude onto a -50...0 dBFS scale, which follows perceived loudness: room
-    /// noise sits near 0 and normal speech lands around the middle.
-    private static func normalizedLevel(rms: Float) -> Float {
-        guard rms > 0 else { return 0 }
-        return min(1, max(0, (20 * log10(rms) + 50) / 50))
     }
 }

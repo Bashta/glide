@@ -93,6 +93,7 @@ private struct SettingsView: View {
     @ObservedObject var permissions: UIPermissionMonitor
     @ObservedObject var claude: UIClaudeStatusModel
     @ObservedObject private var keys = APIKeyStore.shared
+    @ObservedObject private var voiceModel = VoiceModelStore.shared
     @StateObject private var providerState = UIProviderSetupState()
     /// Closes the window (Done button, Esc).
     var onDone: () -> Void = {}
@@ -207,9 +208,15 @@ private struct SettingsView: View {
     }
 
     private var voiceSection: some View {
-        Section("Voice") {
+        Section {
             Picker("Language", selection: $settings.voiceLocale) {
                 ForEach(languages, id: \.id) { Text($0.name).tag($0.id) }
+            }
+            Picker("Voice accuracy", selection: $settings.voiceAccuracy) {
+                ForEach(VoiceAccuracy.allCases) { Text($0.displayName).tag($0) }
+            }
+            if settings.voiceAccuracy == .best {
+                UIVoiceModelStatusRow(store: voiceModel, languageSupported: settings.voiceModelLanguage != nil)
             }
             LabeledContent("Send after a pause of") {
                 HStack(spacing: 10) {
@@ -222,6 +229,26 @@ private struct SettingsView: View {
                 }
             }
             Toggle("Speak replies", isOn: $settings.speakReplies)
+        } header: {
+            Text("Voice")
+        } footer: {
+            Text(voiceFooter)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var voiceFooter: String {
+        switch settings.voiceAccuracy {
+        case .best:
+            return "Your words appear live from Apple's speech recognition; when you pause, Cohere Transcribe "
+                + "rewrites them on your Mac. Audio never leaves your Mac. The model is a one-time download of "
+                + "\(VoiceModelStore.approximateDownloadSize)."
+        case .appleOnly:
+            return "Apple's on-device speech recognition only. No model download."
         }
     }
 
@@ -297,6 +324,43 @@ private struct SettingsView: View {
         Self.languages.contains { $0.id == settings.voiceLocale }
             ? Self.languages
             : Self.languages + [(settings.voiceLocale, Locale.current.localizedString(forIdentifier: settings.voiceLocale) ?? settings.voiceLocale)]
+    }
+}
+
+/// State of the on-device voice model: download progress, preparing, ready, or an error with Retry.
+struct UIVoiceModelStatusRow: View {
+    @ObservedObject var store: VoiceModelStore
+    /// Whether the model covers the speech language (otherwise Apple's text is used).
+    let languageSupported: Bool
+
+    var body: some View {
+        LabeledContent("Voice model") {
+            HStack(spacing: 8) {
+                if store.state.isBusy {
+                    ProgressView().controlSize(.small)
+                }
+                Text(languageSupported ? store.state.statusText : "Not used for this language")
+                    .foregroundStyle(store.state == .ready ? .primary : .secondary)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+                if languageSupported { action }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var action: some View {
+        switch store.state {
+        case .failed:
+            Button("Retry") { store.retry() }
+        case .notDownloaded:
+            Button("Download") { store.prepare() }
+        case .notLoaded:
+            Button("Load now") { store.prepare() }
+        case .downloading, .preparing, .ready:
+            EmptyView()
+        }
     }
 }
 
