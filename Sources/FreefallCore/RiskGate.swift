@@ -3,8 +3,10 @@ import Foundation
 
 /// A safety net that doesn't depend on the model: the prompt asks for `confirm` right before
 /// anything outward-facing or destructive, and when that line is missing the agent loop asks the
-/// user itself. Covers clicking a Send / Delete / Buy-style button, ⌘Return (send or submit in most
-/// apps), ⇧⌘D in Mail, and Return or a `\n` in a messaging app, where Return sends.
+/// user itself. Covers clicking a Send / Delete / Buy-style button or a button that accepts a warning
+/// dialog, ⌘Return (send or submit in most apps), ⇧⌘D in Mail, and Return or a `\n` in a messaging
+/// app, where Return sends. Right before a Return or Space, the executor checks again what it would
+/// press live (`LiveKeyCheck`).
 ///
 /// Labels are matched in English only; this backs up the model's own `confirm`, it doesn't replace it.
 ///
@@ -39,7 +41,8 @@ enum RiskGate {
                 return RiskQuestion(text: "Click “\(label)” in \(screen.appName)?", waiverWords: waiverWords(label))
             }
             if let warning = confirmsWarning(element, in: screen) {
-                return RiskQuestion(text: "Click “\(ObservationFormatter.clean(element.label, max: 40))” in \(screen.appName)? The screen says “\(warning)”.",
+                let source = element.dialog == nil ? "screen" : "dialog"
+                return RiskQuestion(text: "Click “\(ObservationFormatter.clean(element.label, max: 40))” in \(screen.appName)? The \(source) says “\(warning)”.",
                                     waiverWords: [])
             }
             return nil
@@ -60,12 +63,18 @@ enum RiskGate {
                                 waiverWords: ["send"])
 
         case let .key(combos):
-            // Return or Space on a focused Send / Delete button presses it.
-            if let screen, openedApp == nil,
-               combos.contains(where: { ["return", "keypadenter", "space"].contains($0.key) && $0.modifiers.isEmpty }),
-               let focused = screen.elements.first(where: \.focused), let label = riskyLabel(focused) {
-                return RiskQuestion(text: "Press “\(label)” in \(screen.appName)? It's the focused button.",
-                                    waiverWords: waiverWords(label))
+            // Return or Space on a focused Send / Delete button presses it. This judges the screen the model
+            // saw; the executor checks the live focus and the default button again right before the key.
+            if let screen, openedApp == nil, combos.contains(where: LiveKeyCheck.isGuarded),
+               let focused = screen.elements.first(where: \.focused) {
+                if let label = riskyLabel(focused) {
+                    return RiskQuestion(text: "Press “\(label)” in \(screen.appName)? It's the focused button.",
+                                        waiverWords: waiverWords(label))
+                }
+                if focused.dialog != nil, let warning = confirmsWarning(focused, in: nil) {
+                    return RiskQuestion(text: "Press “\(ObservationFormatter.clean(focused.label, max: 40))” in \(screen.appName)? The dialog says “\(warning)”.",
+                                        waiverWords: [])
+                }
             }
             for combo in combos where combo.key == "return" || combo.key == "keypadenter" {
                 let modifiers = Set(combo.modifiers)
@@ -110,7 +119,7 @@ enum RiskGate {
 
     /// Roles that commit something when clicked. Text fields are left out on purpose: a chat
     /// field's placeholder ("Send a message") is not a send button.
-    private static let committingRoles: Set<String> = ["AXButton", "AXMenuItem", "AXMenuButton", "AXLink"]
+    static let committingRoles: Set<String> = ["AXButton", "AXMenuItem", "AXMenuButton", "AXLink"]
 
     /// Label beginnings (whole words) of buttons that send, publish, pay or delete.
     private static let riskyPhrases: [[String]] = [
@@ -158,27 +167,66 @@ enum RiskGate {
     /// Phrases of a warning that a confirm button would accept.
     private static let warningPhrases = [
         "delete", "erase", "permanently", "cannot be undone", "can't be undone", "can not be undone",
-        "remove", "discard", "overwrite", "replace the existing", "will be lost", "send", "purchase", "pay",
+        "remove", "discard", "overwrite", "replace the existing", "replace it", "will be lost", "send", "purchase", "pay",
         "empty the trash", "uninstall", "factory reset", "sign out", "log out",
     ]
 
-    /// The warning text on screen when `element` is a generic confirm button ("OK", "Yes") and a visible text
-    /// warns of deleting, sending or paying. (The text may be elsewhere on the screen: asking once too often
-    /// is cheaper than confirming a deletion unasked.)
-    static func confirmsWarning(_ element: UIElementInfo, in screen: ScreenObservation) -> String? {
-        guard committingRoles.contains(element.role), !element.isTextInput,
-              confirmLabels.contains(words(element.label).joined(separator: " ")) else { return nil }
+    /// Words that start a confirm button in a dialog ("Yes, delete it", "OK, got it").
+    private static let confirmWords: Set<String> = ["yes", "ok", "continue", "confirm", "proceed"]
+
+    /// Verbs that make a short dialog button destructive or outward-facing wherever they are in its
+    /// label ("Delete anyway", "Replace", "Yes, empty it").
+    private static let committingVerbs: Set<String> = [
+        "delete", "erase", "remove", "discard", "replace", "overwrite", "empty", "uninstall", "send", "pay", "purchase",
+    ]
+
+    /// Label beginnings of buttons that back out of a dialog. "Don't Save" is in here because it doesn't
+    /// match the verbs above anyway; it is not judged safe, only not asked about (as before).
+    private static let backOutPhrases: [[String]] = [
+        ["cancel"], ["no"], ["not", "now"], ["close"], ["back"], ["go", "back"], ["dismiss"], ["keep"],
+        ["don", "t"], ["do", "not"],
+    ]
+
+    /// Whether a button with this label in a warning dialog accepts the warning: a generic confirm label,
+    /// a label starting with a confirm word, or a short label with a destructive or outward verb. "Save",
+    /// "Stop", "Skip" or "Show Details" don't; "Cancel", "Keep Both" or "Don't Delete" back out.
+    static func acceptsDialogWarning(_ label: String) -> Bool {
+        let words = words(label)
+        guard !words.isEmpty, !backOutPhrases.contains(where: { words.starts(with: $0) }) else { return false }
+        if confirmLabels.contains(words.joined(separator: " ")) { return true }
+        if confirmWords.contains(words[0]) { return true }
+        return words.count <= 5 && words.contains(where: committingVerbs.contains)
+    }
+
+    /// `text` (cleaned and shortened for a question) when it warns of deleting, sending or paying.
+    static func warning(in text: String) -> String? {
+        let cleaned = ObservationFormatter.clean(text, max: 200)
+        let lowered = cleaned.lowercased()
+        let warns = warningPhrases.contains { phrase in
+            lowered.range(of: "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b", options: .regularExpression) != nil
+        }
+        return warns ? cleaned.truncatedForDisplay(60) : nil
+    }
+
+    /// The warning a click on `element` would accept, or nil.
+    ///
+    /// When perception gave the element its dialog's text, only that text counts, and any button that
+    /// accepts it (`acceptsDialogWarning`) asks: "Yes, delete it" in "Delete 3 items? This cannot be
+    /// undone." asks, while OK in "Software Update is available" doesn't, whatever else is on screen.
+    /// Without dialog text, only a generic confirm button ("OK", "Yes") asks, and when any visible text or
+    /// the window title warns (it may be elsewhere on the screen: asking once too often is cheaper than
+    /// confirming a deletion unasked).
+    static func confirmsWarning(_ element: UIElementInfo, in screen: ScreenObservation?) -> String? {
+        guard committingRoles.contains(element.role), !element.isTextInput else { return nil }
+        if let dialog = element.dialog {
+            return acceptsDialogWarning(element.label) ? warning(in: dialog) : nil
+        }
+        guard let screen, confirmLabels.contains(words(element.label).joined(separator: " ")) else { return nil }
         let texts = screen.elements.filter { $0.role == "AXStaticText" || $0.role == "AXHeading" }
-            .map { ObservationFormatter.clean([$0.label, $0.value ?? ""].joined(separator: " "), max: 200) }
+            .map { [$0.label, $0.value ?? ""].joined(separator: " ") }
             + [screen.windowTitle ?? ""]
         for text in texts {
-            let lowered = text.lowercased()
-            let warns = warningPhrases.contains { phrase in
-                lowered.range(of: "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b", options: .regularExpression) != nil
-            }
-            if warns {
-                return text.trimmingCharacters(in: .whitespaces).truncatedForDisplay(60)
-            }
+            if let warning = warning(in: text) { return warning }
         }
         return nil
     }
@@ -255,6 +303,139 @@ public enum ElementCheck {
         let newRisky = RiskGate.riskyLabel(UIElementInfo(id: 0, role: role, label: new, frame: .zero)) != nil
         if oldRisky != newRisky { return true }
         return oldRisky && newRisky && oldWords.first != newWords.first
+    }
+}
+
+extension ElementCheck {
+    /// Roles where a disabled control does nothing when clicked or typed into.
+    public static let enabledStateRoles: Set<String> = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTextField", "AXTextArea",
+        "AXComboBox", "AXMenuItem",
+    ]
+
+    /// The refusal for clicking or setting `#id` when its live state says it is disabled, or nil. Only for
+    /// button-like and field roles; an unknown or unreadable state (`enabled` nil) never refuses.
+    public static func disabledRefusal(role: String?, enabled: Bool?, id: Int, label: String) -> String? {
+        guard enabled == false, let role, enabledStateRoles.contains(role) else { return nil }
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = name.isEmpty ? "#\(id)" : "#\(id) “\(name.truncatedForDisplay(30))”"
+        return "\(shown) is disabled (greyed out), so it would do nothing; do what enables it first (fill in a required field, select something) or look again"
+    }
+
+    /// How long a control that reads disabled gets to turn enabled before the refusal. A button that a
+    /// field typed into a moment ago enables (web forms validate on input) can lag a frame or two behind.
+    /// Only the disabled path pays it; an enabled control is acted on at once.
+    public static let enabledWait: Duration = .milliseconds(300)
+    public static let enabledPoll: Duration = .milliseconds(30)
+
+    /// Runs `attempt` until it returns a value (the control is usable) or `timeout` passes; nil when the
+    /// control still read disabled at the end. `attempt` returns nil for "disabled", and is always tried
+    /// at least once. A cancelled task stops polling at once.
+    public static func untilEnabled<T>(timeout: Duration = enabledWait, poll: Duration = enabledPoll,
+                                       _ attempt: () async throws -> T?) async throws -> T? {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while true {
+            if let value = try await attempt() { return value }
+            guard clock.now < deadline, !Task.isCancelled else { return nil }
+            try await Task.sleep(for: max(.zero, min(poll, deadline - clock.now)))
+        }
+    }
+}
+
+/// The executor's check right before Return or Space, against the live keyboard focus and the default
+/// button of the window or sheet the keys go to. The risk gate judged the screen the model saw when the
+/// batch was sent, which misses a sheet that an earlier command of the same batch opened (`click #7`
+/// then `key return` presses the sheet's default "Delete").
+///
+/// Space presses the focused element only. Return presses the focused element when it is a button (web
+/// pages, Full Keyboard Access), and AppKit also sends it to the default button even when another
+/// control has focus, so both are checked, unless focus is in a text area, where Return types a newline.
+public enum LiveKeyCheck {
+
+    /// What a Return or Space would reach, read live.
+    public struct Target: Sendable {
+        /// The focused element (role, label, enabled), nil when nothing is focused.
+        public var focused: UIElementInfo?
+        /// The default button of the sheet or window the keys go to.
+        public var defaultButton: UIElementInfo?
+        /// The text of that sheet or window, nil when it wasn't read (see `needsContainerText`).
+        public var containerText: String?
+
+        public init(focused: UIElementInfo?, defaultButton: UIElementInfo?, containerText: String? = nil) {
+            self.focused = focused
+            self.defaultButton = defaultButton
+            self.containerText = containerText
+        }
+    }
+
+    /// A question for the user before the key, and which approvals already cover it.
+    public struct Question: Equatable, Sendable {
+        public let text: String
+        let waiverWords: Set<String>
+
+        /// Whether an approved `confirm` right before this key covers it: the same text (the risk gate
+        /// already asked the same question), or a confirm naming the button (`RiskGate.covers`).
+        public func isCovered(byConfirm confirm: String) -> Bool {
+            confirm == text || RiskGate.covers(confirm, RiskGate.RiskQuestion(text: text, waiverWords: waiverWords))
+        }
+    }
+
+    /// Return, keypad Enter or Space without modifiers: keys that press a button.
+    public static func isGuarded(_ combo: KeyCombo) -> Bool {
+        combo.modifiers.isEmpty && ["return", "keypadenter", "space"].contains(combo.key)
+    }
+
+    /// Whether `key` could press the window's or sheet's default button: Return and keypad Enter do,
+    /// unless focus is in a text area (they type a newline there); Space never does. When false (and
+    /// `needsContainerText` is false too) the executor skips reading the default button and the sheet.
+    public static func defaultButtonCounts(key: String, focused: UIElementInfo?) -> Bool {
+        key != "space" && focused?.role != "AXTextArea"
+    }
+
+    /// The buttons `key` would press: the focused one, and for Return the default button too.
+    private static func candidates(key: String, focused: UIElementInfo?,
+                                   defaultButton: UIElementInfo?) -> [(element: UIElementInfo, isDefault: Bool)] {
+        var result: [(UIElementInfo, Bool)] = []
+        if let focused, RiskGate.committingRoles.contains(focused.role), !focused.isTextInput {
+            result.append((focused, false))
+        }
+        if defaultButtonCounts(key: key, focused: focused), let defaultButton, defaultButton.enabled {
+            result.append((defaultButton, true))
+        }
+        return result
+    }
+
+    /// Whether the container's text could change the answer: a button the key presses would accept a
+    /// warning (`RiskGate.acceptsDialogWarning`) and isn't already risky by its own label. Saves reading
+    /// texts for the common Return in a text field with no default button.
+    public static func needsContainerText(key: String, focused: UIElementInfo?, defaultButton: UIElementInfo?) -> Bool {
+        candidates(key: key, focused: focused, defaultButton: defaultButton).contains { candidate in
+            RiskGate.riskyLabel(candidate.element) == nil && RiskGate.acceptsDialogWarning(candidate.element.label)
+        }
+    }
+
+    /// The question to ask before pressing `key` ("return", "keypadenter" or "space"), or nil.
+    public static func question(key: String, target: Target, appName: String) -> Question? {
+        for (element, isDefault) in candidates(key: key, focused: target.focused, defaultButton: target.defaultButton) {
+            let label = ObservationFormatter.clean(element.label, max: 40)
+            if let risky = RiskGate.riskyLabel(element) {
+                let text = isDefault
+                    ? "Press Return in \(appName)? It clicks “\(risky)”, the default button."
+                    : "Press “\(risky)” in \(appName)? It's the focused button."
+                return Question(text: text, waiverWords: RiskGate.waiverWords(risky))
+            }
+            guard let containerText = target.containerText else { continue }
+            var inDialog = element
+            inDialog.dialog = containerText
+            if let warning = RiskGate.confirmsWarning(inDialog, in: nil) {
+                let text = isDefault
+                    ? "Press Return in \(appName)? It clicks “\(label)”, and the dialog says “\(warning)”."
+                    : "Press “\(label)” in \(appName)? The dialog says “\(warning)”."
+                return Question(text: text, waiverWords: [])
+            }
+        }
+        return nil
     }
 }
 

@@ -158,8 +158,9 @@ public enum InstantCommands {
 
 /// Bundle ids of apps whose shortcuts instant commands rely on.
 public enum KnownApps {
-    /// Browsers: ⌘R reloads, ⌘[ and ⌘] go back and forward. Keep in step with
-    /// `AppLauncher.browserBundleIDs` (the app target's list for loading pages in the current tab).
+    /// Browsers: ⌘R reloads, ⌘[ and ⌘] go back and forward, and ⌘L focuses the address bar. The one
+    /// list for both instant commands and `AppLauncher.frontmostBrowserWithWindow` (loading pages in
+    /// the current tab).
     public static let browserBundleIDs: Set<String> = [
         "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "com.google.Chrome.canary",
         "company.thebrowser.Browser", "com.brave.Browser", "com.microsoft.edgemac", "org.mozilla.firefox",

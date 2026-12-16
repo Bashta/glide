@@ -71,6 +71,13 @@ enum PerceptionAX {
         case role, title, detail, value, children
     }
 
+    /// Read per parent while looking for the sheet or web dialog around the focused element.
+    static let ancestorAttributeNames = ["AXRole", "AXSubrole", "AXParent"]
+
+    enum AncestorSlot: Int {
+        case role, subrole, parent
+    }
+
     /// Read once per observation on the application element.
     static let appAttributeNames = [
         "AXFocusedWindow", "AXMainWindow", "AXWindows", "AXMenuBar", "AXFocusedUIElement", "AXChildren",
