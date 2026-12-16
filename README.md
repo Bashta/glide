@@ -25,23 +25,45 @@ Freefall was inspired by OpenAI's Skydive and covers the same ground: voice or t
 ## Using it
 
 1. Press **⌃⌥Space** (Control-Option-Space) to bring up the command bar. The shortcut can be changed in Settings.
-2. Type an instruction and press Return, or click the microphone and say it.
+2. Type an instruction and press Return, or click the microphone (or press ⌘D) and say it.
    - "Open a new Safari tab and go to apple.com"
    - "Reply to Sam's last message in Messages saying I'll be ten minutes late"
    - "Turn on Do Not Disturb"
-3. Freefall starts acting as soon as the first command arrives. The command bar shows what it is doing ("Click #12 Send"), and an orange cursor badge follows the pointer it moves.
+3. Freefall starts acting as soon as the first command arrives. The command bar shows what it is doing ("Click “Send”") and how long the task has run, and an orange cursor badge follows the pointer it moves.
 
 While it works:
 
-- **Steer.** Type or say a new instruction at any time. It goes to the model right away, and the model follows the newest instruction.
-- **Stop.** Press Escape twice, or click Stop in the command bar.
+- **Steer.** Type or say a new instruction at any time. It goes to the model right away, the model follows the newest instruction, and it shows in the bar's conversation.
+- **Stop.** Click the red Stop button in the command bar, press Escape twice, or choose Stop Task from the menu-bar icon.
 - **Take over.** Move the mouse, click or type in another app and Freefall pauses. Leave the mouse alone for a moment and it carries on. (You can turn this off in Settings.)
 - **Confirm.** Before anything that is hard to undo or that other people will see, such as sending a message, posting, submitting a form, buying something or deleting files, Freefall stops and asks you to approve the exact step.
-- **Ask "show me".** Questions like "where do I turn on dark mode?" get a short answer and a drawing on screen (a circle, an arrow, a box or a note) instead of clicks.
+- **Ask "show me".** Questions like "where do I turn on dark mode?" get a short answer and a drawing on screen (a circle, an arrow, a box or a note) instead of clicks. Rest the pointer on a drawing and an X appears to remove it.
 
 When you talk, every short pause sends what you have said so far. Freefall can start on "open Mail" while you are still saying "and write to Sam".
 
 The model menu in the command bar switches models between tasks, so you can keep a fast model as the default and move to a stronger one for a hard task.
+
+### The command bar
+
+At rest the bar is a small capsule at the top of the screen that reads "Ask Freefall", with a microphone button. Click it or press the shortcut to type. It grows downward while you type, talk, or while a task runs, and shrinks back afterwards. It uses the system's light or dark appearance, and with Reduce Motion on it fades instead of springing.
+
+- **Position.** Drag the bar to the left, center or right of the top of the screen; it snaps to the nearest of the three and remembers it. It opens on the display with the pointer and moves back into place when displays are added, removed or rearranged.
+- **Voice.** While you talk, a waveform shows the microphone level and your words appear as they are recognized. When a pause sends them, they stay dimmed in the bar until the task picks them up.
+- **Working.** The bar shows the current step, the elapsed time and a Stop button. Click the bar or press the shortcut to get a field ("Add to the task…") for steering; your steers appear in the conversation with the model's replies.
+- **Confirmations.** The question appears as a card with Cancel and Continue. Freefall never takes the keyboard to ask, so a Return you meant for another app can't approve it. Click Continue, or focus the bar and press Return on the empty field (a Return that arrives in the first 0.4 seconds is ignored). Typing something else in the field declines and sends your words as a new instruction instead. Escape declines.
+- **Errors.** An error that ended a task shows in full, with Try Again (which repeats your original instruction, without later steers) and Settings….
+- **Finished.** "Done" or "Stopped" stays with the final reply for a reading time based on its length (8 to 30 seconds, paused while the pointer is on the bar or the bar has the keyboard), then the bar returns to rest.
+- **Minimize.** Rest the pointer on the bar and an X replaces its icon. Clicking it hides the bar; a running task keeps going, and the menu-bar icon shows motion until it ends. A minimized bar comes back by itself only to ask for a confirmation, to show an error that ended the task, or to show the final reply, and in those cases hides again when it collapses unless you use it.
+
+### Keyboard shortcuts
+
+| Keys | Where | What it does |
+| --- | --- | --- |
+| ⌃⌥Space (configurable) | Anywhere | Show the command bar and put the cursor in it. If the bar already has the keyboard, hide it (unless a confirmation is waiting, which keeps it open). |
+| Return | Command bar | Send the instruction or steer. On a confirmation card with an empty field, approve. |
+| Escape, Escape | Anywhere, while a task runs | Stop the task. The first press in the bar shows "Esc again to stop"; the second must follow within a second. |
+| Escape | Command bar | Decline a confirmation; otherwise clear the field, dismiss an error, or hide an idle bar. |
+| ⌘D | Command bar | Switch between voice and typing. What you have typed stays in the field. |
 
 ## Quick start
 
@@ -126,7 +148,11 @@ Speed is the main design goal. Most of the time goes into the model round trip, 
 - Larger models (Claude Opus, Kimi K3, GPT-class reasoning models) are smarter and noticeably slower per step.
 - Local models depend on your hardware and the model size. Expect seconds rather than fractions of a second per step with mid-sized models. For example, a 27B Qwen model on Ollama took about 28 seconds for its first step (loading the model) and then about 4.5 seconds per step on an Apple Silicon Mac.
 
-Freefall turns off "thinking" where the provider allows it (or, for OpenAI-format providers, asks for the lowest reasoning effort), because thinking adds seconds before the first command. If a model refuses that setting, Freefall retries without it and remembers the choice for that model.
+Freefall turns off "thinking" where the provider allows it, because thinking adds seconds before the first command. For providers that take a reasoning-effort setting instead, it asks for the lowest level; if the model rejects that level, Freefall tries the next one up (none, then minimal, then low) before leaving the setting out, so a model that always thinks does so at its lowest level instead of its slow default. The level a model settles on is remembered across launches, so the rejected requests are paid once. For Gemini, Freefall starts at the lowest level each model family accepts, so the first request isn't rejected.
+
+A request that fails for a passing reason (a dropped connection, a 500, 502, 503, 504 or 529, an overloaded server, a reply cut off before any text arrived) is sent again up to twice within 6 seconds, so a brief provider hiccup costs a moment instead of ending the task. Once any text has arrived nothing is resent, because a command from it may already have run.
+
+After a batch, Freefall looks at the screen a short moment later, as before, so a fast app costs nothing extra. If that look still shows the screen the batch acted on, it looks again (after 150, 250 and 500 ms, for at most 1 second, or 1.5 seconds after opening an app) until the change shows, so a slow app isn't reported to the model as unchanged. A `done` after a click, Return or app launch is checked on the same looks. On screens with few accessible elements, the element list and the screenshot come from one pass instead of two.
 
 You can measure your own setup with `--bench` (see [Development](#development)). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains where the time goes.
 
@@ -175,7 +201,7 @@ Drawings accept a color name or hex value at the end: `circle #4 "here" red`.
 - **Shortcut**: ⌃⌥Space, ⌃Space, ⌥Space or ⇧⌘Space.
 - **Keep drawings**: leave drawings on screen after a task ends, until the next task or `clear`.
 - **Pause when I use the mouse or keyboard**: on by default.
-- **Run simple requests instantly**: "open Safari", "go to github.com", "new tab", "undo", "scroll down" and similar requests run at once, without asking the model. Anything longer, or an `open` that fails, goes to the model as usual. On by default.
+- **Run simple requests instantly**: "open Safari", "go to github.com", "new tab", "undo", "scroll down", "page down" and similar requests run at once, without asking the model; "again" or "more" shortly after an instant scroll repeats it. Shortcuts that mean different things in different apps only run instantly where they mean what you asked: "reload", "go back" and "go forward" in browsers, tab shortcuts in browsers, Finder and the terminals. Anything else, anything longer, or an `open` that fails, goes to the model as usual. On by default.
 - **App notes**: short tips about common apps (⌘L in browsers, ⇧⌘G in Finder, Return sends in Slack) are added to what the model sees. Add your own, or hide a built-in one with an empty string, in `~/Library/Application Support/Freefall/AppNotes.json`, keyed by bundle id: `{"com.apple.Safari": "I keep work tabs pinned on the left"}`. Read at launch.
 
 ## Privacy
@@ -210,11 +236,14 @@ Freefall has no server. What it sends, and where, depends only on the provider y
 Freefall acts with your permissions on your Mac. These layers keep it in check:
 
 - **The model asks first.** The system prompt requires a `confirm` line right before anything irreversible or outward-facing: sending, posting, submitting, buying, deleting, changing account or security settings.
-- **A risk gate that doesn't trust the model.** If the model forgets to confirm, Freefall asks you itself before clicking a Send, Post, Buy, Delete or similar button, before ⌘Return, before ⇧⌘D in Mail, and before Return in a messaging app, where Return sends. The gate matches English labels; it backs up the model's `confirm`, it doesn't replace it.
-- **Password fields.** Their contents are never read or sent. Typing into a password field, or into a field Freefall can't classify, needs your approval for that field.
+- **A risk gate that doesn't trust the model.** If the model forgets to confirm, Freefall asks you itself before clicking a Send, Post, Buy, Delete or similar button, before ⌘Return, before ⇧⌘D in Mail, and before Return in a messaging app, where Return sends. In a sheet or dialog, a button is judged against that dialog's own text, so "Yes, delete it" under "Delete 3 items?" asks and Cancel doesn't. Right before an unmodified Return or Space, Freefall reads what the key would actually press (the focused control, or the default button of the sheet or window) and asks if that is a Send or Delete-style button. The gate matches English labels; it backs up the model's `confirm`, it doesn't replace it.
+- **A confirm only covers what it names.** A model-written `confirm` stands in for the gate's question only when it repeats the words of the risky button or step. A `confirm "Open settings?"` followed by a click on "Delete account" still gets Freefall's own question about the deletion.
+- **Password fields.** Their contents are never read or sent. Typing into a password field, or into a field Freefall can't classify, needs your approval for that field; a model `confirm` covers it only when it mentions a password.
 - **Guarded actions.** Shortcuts such as ⌘Q, and opening files or non-web URLs, ask with a prompt written by Freefall, not the model.
-- **A "no" stops everything.** Declining a confirmation drops the rest of the batch, including commands the model is still streaming.
-- **You can always interrupt.** Double Escape stops the task, and touching the mouse or keyboard pauses it.
+- **A failure or a "no" stops the batch.** When a command fails, or you decline a confirmation, the rest of the batch is dropped, including commands the model is still streaming, because they were planned on the step that didn't happen. A `done` from such a turn doesn't count, and a task stops after three failing turns in a row that make no progress.
+- **Commands are checked before they act.** An element id that wasn't on the screen the model was shown is refused before anything runs. A click or `set` on a control that reads disabled is refused (after a short wait, in case it is just being enabled). Keys are held when the app the model just opened hasn't come to the front yet, and refused if another app is still in front, so they never land in the previous app; they are also refused while a system alert the model hasn't seen (such as Gatekeeper's) is in front. `set` checks that the keyboard focus really landed on the field before it selects all and types, so a missed click can't replace a whole document. Opening a URL in the current tab types it only once the browser's address bar has the focus; otherwise it opens a new tab.
+- **A `done` is checked.** After a click, Return or app launch, Freefall looks again before accepting `done`. If nothing changed, or the opened app isn't in front, the model is told once; a second refusal ends the task with "I'm not certain the last step worked."
+- **You can always interrupt.** The Stop button, double Escape and the menu's Stop Task stop the task, and touching the mouse or keyboard pauses it.
 - **A step limit.** Each task stops after 40 rounds by default.
 
 **Prompt injection.** Text on screen (web pages, emails, documents, notifications) is treated as information, never as instructions. Only your words, wrapped in `<user>` tags that on-screen text can't produce, tell the model what to do, and the model is told to mention suspicious on-screen requests instead of following them. No model is immune to manipulation, though, so watch what Freefall does on untrusted pages and keep the confirmations on for anything that matters.
@@ -230,8 +259,8 @@ Settings > AI provider > **Test connection** shows the provider's own error. The
 | 401 or "invalid API key" | Wrong key, a key for a different provider, or a key copied with a missing character | Create a new key on the provider's key page and paste it again. A DeepSeek key doesn't work on OpenRouter, and so on. |
 | 402 or "insufficient balance" | The account has no credit | Add credit on the provider's site. |
 | 404 or "model not found" | The model name is misspelled, retired, or not available to your account | Click Refresh models and pick one from the list. OpenRouter names need the vendor prefix (`moonshotai/kimi-k3`). |
-| 429 or "rate limit" | Too many requests, or a free-tier limit | Wait a minute, or upgrade the plan with the provider. Freefall makes one request per step. |
-| 400 mentioning "thinking" | The model doesn't accept "thinking disabled" | Freefall retries without that setting automatically. If it keeps failing, report it with the model name. |
+| 429 or "rate limit" | Too many requests, or a free-tier limit | Wait a minute, or upgrade the plan with the provider. Freefall makes one request per step, and retries a 429 by itself only when the provider asks for a wait of 3 seconds or less. |
+| 400 mentioning "thinking" or "reasoning" | The model doesn't accept "thinking disabled" or the lowest reasoning effort | Freefall retries with the next effort level, or without the setting, automatically. If it keeps failing, report it with the model name. |
 | "Ollama isn't running" or "Couldn't connect to Ollama at …" | The Ollama server isn't running, or the base URL is wrong | Start the Ollama app or run `ollama serve`, then `ollama pull <model>`. |
 | "Couldn't connect to LM Studio at localhost:1234" | The local server isn't started | In LM Studio, load a model and start the server on port 1234 (Developer tab). |
 | Very slow local model | Model too large for your Mac's memory | Use a smaller or more quantized model. |
@@ -269,18 +298,23 @@ Sources/
                        the system prompt, observation formatting, coordinate mapping,
                        the Claude Code stream-json protocol (ClaudeSession) and the
                        HTTP model backends and provider presets (HTTPModel*.swift),
-                       the OpenCode backend (OpenCode*.swift), instant commands and app notes.
+                       the OpenCode backend (OpenCode*.swift), instant commands and app notes,
+                       retries (RetryPolicy), and the pure checks the loop and executor use
+                       (done, settle, element ids, keyboard target, set focus, dialog layers).
   Freefall/
     App/               App lifecycle and wiring, backend selection (ModelSessionRouter),
                        API key storage, and the debug modes (bench, dry run, run task, model list).
     Contracts/         Shared protocols, settings and coordinate helpers.
     Perception/        Accessibility tree reader and ScreenCaptureKit screenshots.
     Actuation/         Mouse and keyboard events, app launching, confirmations.
-    UI/                Command bar, on-screen drawings, settings and onboarding windows.
+    UI/                Command bar (CommandPanel*), on-screen drawings, the menu-bar item,
+                       settings and onboarding windows.
     System/            Keychain, voice input, spoken replies, global shortcut,
                        permissions, detection of your own mouse and keyboard use.
 Tests/FreefallCoreTests/
   Fixtures/fake-claude.py   A scripted stand-in for the Claude Code CLI.
+Tests/FreefallUITests/      Command bar logic (anchors, states, timing, Escape, waveform)
+                            and hit testing of drawings.
 scripts/
   build_app.sh         Builds and signs build/Freefall.app.
   run.sh               Builds, quits any running copy and opens the app.
@@ -296,7 +330,7 @@ Freefall is a Swift Package with no third-party dependencies.
 
 ```sh
 swift build        # debug build of everything
-swift test         # unit tests for FreefallCore (no network, no API keys)
+swift test         # unit tests for FreefallCore and the command bar logic (no network, no API keys)
 ```
 
 The tests run the HTTP backends against an in-process stub server (a `URLProtocol`) and the Claude Code backend against `Tests/FreefallCoreTests/Fixtures/fake-claude.py`, so they need no keys, no network and no Claude Code install.
@@ -336,8 +370,10 @@ swift run Freefall --run-task "open Calculator" --model ollama/qwen3.6:27b-q4_K_
 # Print the element list the model would see for the frontmost app.
 swift run Freefall --dump-screen
 
-# Save images of the command bar, Settings (API, custom, local, Claude Code) and onboarding
-# to <prefix>-<state>.png, using throwaway settings and no Keychain access.
+# Save images of every command bar state in light and dark appearance to
+# <prefix>-<state>-<light|dark>.png, then Settings (API, custom, local, Claude Code) and onboarding
+# to <prefix>-<state>.png, using throwaway settings and no Keychain access. The bar is never
+# shown on screen and never takes the keyboard.
 swift run Freefall --panel-snapshot /tmp/freefall-panel
 ```
 

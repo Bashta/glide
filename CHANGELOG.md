@@ -12,16 +12,50 @@ All notable changes to Freefall are listed here. The format follows [Keep a Chan
 - App notes: tips for common apps in what the model sees, plus your own in `AppNotes.json`.
 - Progress checks: the model is told when its commands changed nothing, and a task that repeats the same commands without effect stops.
 - Settings has a Done button, and Escape closes it.
+- A redesigned command bar. At rest it is a small "Ask Freefall" capsule at the top of the screen with a microphone button; it grows downward for typing, voice, work in progress, steering, confirmations, errors and the conversation. It follows the system's light or dark appearance and respects Reduce Motion.
+- The bar can be dragged to the left, center or right of the top of the screen, and remembers where it was put.
+- A red Stop button and the elapsed time while a task runs. The first Escape in the bar shows "Esc again to stop".
+- A Stop Task item in the menu-bar menu, and a menu-bar icon that shows motion while a task runs.
+- ⌘D in the command bar switches between voice and typing, keeping what was typed.
+- A waveform of the microphone level while you talk, and spoken words shown dimmed until the task picks them up.
+- Resting the pointer on the bar shows an X that minimizes it; a running task keeps going. A minimized bar comes back by itself only for a confirmation, an error that ended the task, or the final reply.
+- Confirmations appear as a card with Cancel and Continue. Typing in the field below the card declines it and sends your words as a new instruction.
+- Resting the pointer on a drawing shows an X that removes it. The agent's own clicks never do.
+- The done check: a `done` after a click, Return or app launch is accepted only once the screen shows a change (and the opened app is in front). The model is told once; a second refusal ends the task with "I'm not certain the last step worked."
+- Sheets, dialogs, popovers and menus are recognized as layers: their controls are listed first and tagged `(in sheet)` and the like, and the screen shows the sheet's or dialog's text.
+- Right before Return or Space, Freefall checks what the key would press in the live app and asks first if that is a Send or Delete-style button.
+- Retries for transient provider failures (dropped connections, HTTP 500, 502, 503, 504 and 529, overload errors, cut-off streams, and 429 when the provider asks for a wait of 3 seconds or less): up to two within 6 seconds, only before any text has arrived.
+- "page up", "page down", and "again" or "more" after an instant scroll, as instant commands.
+- `--panel-snapshot` renders every command bar state in light and dark appearance. A new `FreefallUITests` test target covers the bar's logic.
 
 ### Changed
 
 - The risk gate also asks before OK or Yes in a warning dialog, Return or Space on a focused Send or Delete button, dragging onto the Trash, and typing destructive shell commands.
 - Before a click, the target is checked again: a changed role, a label that became risky, or a covering window or dialog cancels the click.
+- A failed command drops the rest of its batch, including lines still streaming, and the next screen lists what was skipped. A `done` in that turn is refused, and a task stops after three failing turns in a row that make no progress.
+- Element ids that weren't on screen, `type` and `set` lines with an unclosed quote, and invalid lines after commands are refused before they run. Lines after `done` or `look` are ignored.
+- A model-written `confirm` waives the risk gate's question only when it repeats the risky step's words, and covers a password-field prompt only when it mentions a password.
+- In a sheet or dialog, the risk gate judges a button against that dialog's text instead of the whole screen.
+- Clicks and `set` on a control that reads disabled are refused, after a short wait in case it is being enabled.
+- Instant shortcuts depend on the app in front: "reload", "go back" and "go forward" run instantly only in browsers, tab shortcuts only in browsers, Finder and the terminals. In other apps those requests go to the model, so ⌘R is no longer pressed in Mail (Reply) or ⌘T in Mail (the Fonts panel).
+- After a batch, the screen is looked at again while it still matches the old one (up to 1 s, 1.5 s after opening an app), so slow apps are not reported as unchanged. Fast apps cost nothing extra.
+- Sparse screens are read in one pass together with their screenshot instead of two.
+- A rejected `reasoning_effort` steps from none to minimal to low before the field is dropped, and the level is remembered across launches. Gemini models start at the lowest level they accept.
+- Starting voice input also warms the provider connection.
+- The model prompt: use only listed ids, a disabled control may be clicked right after the command that enables it, commands stay in English while typed text follows your language, and `wait` after `open` is rarely needed.
+- Steers show in the command bar's conversation. Try Again repeats the original instruction without them.
+- A confirmation is approved only by a click, or by Return on an empty field after the bar was focused and the card has been up for 0.4 seconds. The shortcut focuses the bar instead of hiding it while a confirmation waits.
+- The finished state stays for a reading time based on the reply (8 to 30 seconds) and pauses while the bar is hovered or focused.
 
 ### Fixed
 
 - The command bar cut its conversation, error messages included, down to a one-pixel sliver. Errors now show in full, with Try Again and Settings… buttons.
 - Invisible characters (zero-width spaces, direction marks) in on-screen labels could hide a Send or Delete button from the risk gate. They are now removed.
+- An approved `confirm` with unrelated text could cover a risky click that followed it (for example a `confirm "Open settings?"` before a click on "Delete account").
+- After `open` gave up waiting for a slow app, the next `type` or `key` could land in the previous app. Keys now wait up to 500 ms for the opened app and are refused if another app is still in front. They are also refused while an unseen Gatekeeper or notification alert is in front.
+- `set` could press ⌘A and type into a whole document or page when its click missed the field. It now refuses targets that can't take text and checks the focus before selecting.
+- Opening a URL in the current tab could type it into a web page's field. It is now typed only when the address bar has the focus, and opens a new tab otherwise.
+- The default Gemini preset paid for a rejected request on its first turn.
 
 ## 0.1.0 - 2026-12-15
 
