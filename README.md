@@ -41,6 +41,8 @@ While it works:
 
 When you talk, every short pause sends what you have said so far. Glide can start on "open Mail" while you are still saying "and write to Sam".
 
+Your words appear live from Apple's speech recognition. When a pause sends them, Glide transcribes that stretch of audio again with Cohere Transcribe 2.0 Nano, an open speech model that runs on your Mac's Neural Engine and is more accurate, especially with accents, background noise and names. It also leaves out "um"s and repeated words. That takes about 0.2 seconds on an M5. If the model isn't ready yet, takes longer than 0.8 seconds or returns something that looks wrong, Glide sends Apple's text instead. The model is a one-time download of about 600 MB; until it is ready, Apple's text is used. Settings > Voice accuracy > Apple only turns it off.
+
 The model menu in the command bar switches models between tasks, so you can keep a fast model as the default and move to a stronger one for a hard task.
 
 ### The command bar
@@ -70,7 +72,7 @@ At rest the bar is a small capsule at the top of the screen that reads "Ask Glid
 ### Requirements
 
 - macOS 14 Sonoma or later, on Apple Silicon or Intel.
-- Xcode 15.3 or later (Swift 5.10 or newer), or its command line tools (`xcode-select --install`), to build.
+- Xcode 16 or later (Swift 6.0 or newer), or its command line tools (`xcode-select --install`), to build. Build with Xcode 26 (Swift 6.2) or later to get the SpeechAnalyzer live voice engine on macOS 26; older toolchains build Glide with Apple's older recognizer only.
 - One of: the Claude Code CLI signed in to your Claude account, an API key from a supported provider, or Ollama or LM Studio running locally.
 
 ### Build and open
@@ -102,7 +104,7 @@ The first launch opens a short setup window. macOS asks for each permission the 
 | Accessibility | Yes | Read the controls of the frontmost app (buttons, fields, menus), move the pointer, click and type. Also needed to notice your key presses in other apps (double Escape, pause on typing). |
 | Screen Recording | Yes | Take a screenshot when the controls alone are not enough, for example in games, canvases or apps with poor accessibility support. |
 | Microphone | Only for voice | Hear your instructions while the microphone is on. |
-| Speech Recognition | Only for voice | Turn your speech into text. macOS does this on your Mac when the language model for your language is installed. |
+| Speech Recognition | Only for voice | Turn your speech into text. macOS does this on your Mac when the language model for your language is installed. Glide's own voice model (see [Settings](#settings)) also runs on your Mac. |
 
 ### Pick a provider
 
@@ -197,6 +199,7 @@ Drawings accept a color name or hex value at the end: `circle #4 "here" red`.
 - **Custom instructions**: preferences added to the system prompt, such as "I use Arc, not Safari".
 - **Claude Code CLI > CLI path** (shown while Claude Code is the selected provider): leave empty to detect it automatically. Glide looks in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` and your `PATH`.
 - **Voice**: recognition language (empty means the system language) and the pause length that sends your words (0.7 s by default).
+- **Voice accuracy**: Best (Cohere Transcribe on your Mac, the default) or Apple only. With Best, the voice model's state shows below: "Downloading voice model… 42%", "Preparing…" (the first load compiles the model for the Neural Engine, about 15 seconds on an M5 and longer on older Macs, also after each update of Glide), "Ready", or an error with Retry. The model covers English, French, German, Spanish, Italian, Portuguese, Dutch, Polish, Greek, Arabic, Japanese, Chinese, Korean and Vietnamese; for other languages Apple's text is sent. If you have used voice before (the microphone is allowed), Glide prepares the model in the background at launch; otherwise the first time you talk.
 - **Speak replies**: read the model's messages aloud.
 - **Shortcut**: ⌃⌥Space, ⌃Space, ⌥Space or ⇧⌘Space.
 - **Keep drawings**: leave drawings on screen after a task ends, until the next task or `clear`.
@@ -225,11 +228,11 @@ Glide has no server. What it sends, and where, depends only on the provider you 
 | Ollama, LM Studio | Nobody. The server runs on your Mac and the data stays there (unless you point the base URL at another machine). |
 | Custom endpoints | Whatever server you entered. If you change a custom provider's base URL later, the saved key goes to the new server. |
 
-**Speech** is turned into text by macOS, on your Mac when the language model for your language is installed and otherwise by Apple's speech service. Audio is never sent to a model provider.
+**Speech** is turned into text on your Mac wherever possible. On macOS 26 and later the live words come from Apple's on-device SpeechAnalyzer (macOS downloads its model for your language once, from Apple). On earlier versions, or for a language SpeechAnalyzer doesn't support, they come from Apple's older recognizer, which works on your Mac when the language is installed and otherwise uses Apple's speech service. With Voice accuracy set to Best, the final text comes from Cohere Transcribe 2.0 Nano, which runs on your Mac: its model files (about 600 MB, Apache-2.0) are downloaded once from Hugging Face (`FluidInference/cohere-transcribe-2.0-nano-coreml`) to `~/Library/Application Support/Glide/Models`, and no audio or text is sent anywhere to transcribe. Glide keeps the last 35 seconds of microphone audio in memory while the microphone is on, only to transcribe the utterance you just finished; it is never written to disk. Audio is never sent to a model provider.
 
 **API keys** are stored in the macOS login Keychain (service `app.glide.mac`, one item per provider), are never synced to iCloud, and are never logged or written to disk by Glide. A key is sent only in requests to its own provider: the preset's fixed host, or, for custom and local providers, the base URL saved in Settings (so changing that URL sends the saved key to the new server). The debug modes' `--base-url` flag is the exception: it sends that provider's key (from the Keychain or the environment) to the URL you pass, so only use it with servers you trust.
 
-**On disk** Glide stores its settings in UserDefaults and keys in the Keychain. It keeps no transcripts and no screenshots. Usage counts toward your Claude plan or your provider's bill.
+**On disk** Glide stores its settings in UserDefaults, keys in the Keychain and the voice model's files in `~/Library/Application Support/Glide/Models` (delete the folder to remove them; they download again when needed). It keeps no transcripts, no recordings and no screenshots. Usage counts toward your Claude plan or your provider's bill.
 
 ## Security model
 
@@ -293,7 +296,7 @@ Settings > AI provider > **Test connection** shows the provider's own error. The
 ## Project layout
 
 ```
-Package.swift
+Package.swift          The package; Package@swift-6.2.swift is the same for Swift 6.2+.
 Sources/
   GlideCore/           Pure logic with no AppKit, covered by unit tests:
                        the action language parser, the agent loop, the risk gate,
@@ -301,18 +304,23 @@ Sources/
                        the Claude Code stream-json protocol (ClaudeSession) and the
                        HTTP model backends and provider presets (HTTPModel*.swift),
                        the OpenCode backend (OpenCode*.swift), instant commands and app notes,
-                       retries (RetryPolicy), and the pure checks the loop and executor use
-                       (done, settle, element ids, keyboard target, set focus, dialog layers).
+                       retries (RetryPolicy), the pure checks the loop and executor use
+                       (done, settle, element ids, keyboard target, set focus, dialog layers),
+                       and voice decisions (VoiceTranscription: which text is sent, the audio
+                       buffer, word error rate).
   Glide/
     App/               App lifecycle and wiring, backend selection (ModelSessionRouter),
-                       API key storage, and the debug modes (bench, dry run, run task, model list).
+                       API key storage, and the debug modes (bench, dry run, run task, model list,
+                       transcription bench).
     Contracts/         Shared protocols, settings and coordinate helpers.
     Perception/        Accessibility tree reader and ScreenCaptureKit screenshots.
     Actuation/         Mouse and keyboard events, app launching, confirmations.
     UI/                Command bar (CommandPanel*), on-screen drawings, the menu-bar item,
                        settings and onboarding windows.
-    System/            Keychain, voice input, spoken replies, global shortcut,
-                       permissions, detection of your own mouse and keyboard use.
+    System/            Keychain, voice input (SpeechListener with the SpeechAnalyzer and
+                       SFSpeechRecognizer engines, VoiceModelStore for Cohere Transcribe),
+                       spoken replies, global shortcut, permissions, detection of your own
+                       mouse and keyboard use.
 Tests/GlideCoreTests/
   Fixtures/fake-claude.py   A scripted stand-in for the Claude Code CLI.
 Tests/GlideUITests/         Command bar logic (anchors, states, timing, Escape, waveform)
@@ -328,7 +336,7 @@ docs/
 
 ## Development
 
-Glide is a Swift Package with no third-party dependencies.
+Glide is a Swift Package. Its one dependency is [FluidAudio](https://github.com/FluidInference/FluidAudio) (Apache-2.0), which runs Cohere Transcribe on the Neural Engine; it is pinned to a commit in `Package.swift`. With Swift 6.2 or later `Package@swift-6.2.swift` is used instead, which builds only FluidAudio's speech recognition (no text-to-speech, diarization or text-normalization binary). Keep the two manifests in sync.
 
 ```sh
 swift build        # debug build of everything
@@ -373,6 +381,14 @@ swift run Glide --dry-run "open a new Safari tab" --model deepseek/deepseek-flas
 # Every confirmation is declined automatically, and the run stops after 120 s.
 # Exit codes: 0 finished, 1 the agent reported an error, 2 bad arguments, 3 timed out.
 swift run Glide --run-task "open Calculator" --model ollama/qwen3.6:27b-q4_K_M
+
+# Compare speech engines on recorded clips (never the microphone): every .wav/.aiff in the folder with
+# a sibling .txt reference is transcribed by Apple SpeechAnalyzer (file mode), Cohere Transcribe 2.0
+# Nano and, for comparison only, Parakeet TDT v3; prints word error rates and warm per-clip times
+# (first-load times separately). Downloads the models the first time. --live [n] also plays n clips in
+# real time through the app's own live path (SpeechAnalyzer's live words, the audio buffer and the
+# voice model with its 0.8 s deadline).
+swift run Glide --transcribe-bench ~/voice-clips --locale en-US --live 12
 
 # Print the element list the model would see for the frontmost app.
 swift run Glide --dump-screen

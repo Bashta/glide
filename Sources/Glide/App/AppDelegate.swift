@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Combine
 import GlideCore
 import os
@@ -73,6 +74,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        if arguments.contains("--transcribe-bench") {
+            Task { exit(await TranscribeBench.run(arguments: arguments)) }
+            return
+        }
         if arguments.contains("--list-models") {
             Task { [settings] in exit(await ModelListing.run(arguments: arguments, settings: settings)) }
             return
@@ -110,7 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         panel = CommandPanelController(settings: settings)
         speaker = ReplySpeaker(settings: settings)
-        speech = SpeechListener(settings: settings)
+        speech = SpeechListener(settings: settings, voiceModel: VoiceModelStore.shared)
         uiFanout = AgentUIFanout(panel: panel, speaker: speaker, speech: speech)
 
         let settings = self.settings
@@ -155,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         uiFanout.onTaskStarted = { [weak self] in self?.taskStarted() }
 
         wireSpeech()
+        prepareVoiceModelIfVoiceIsUsed()
         wireActivityMonitor()
         registerHotKey()
         observeSettings()
@@ -479,6 +485,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Someone who uses voice (the microphone is allowed) gets the on-device model downloaded, compiled
+    /// and warmed up in the background now, so their first sentence doesn't wait for it. Never blocks.
+    private func prepareVoiceModelIfVoiceIsUsed() {
+        guard settings.voiceModelLanguage != nil,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        VoiceModelStore.shared.prepare()
+    }
+
     private func toggleVoice() {
         if speech.isListening {
             // Send what was heard but not yet committed (the user may click off right after speaking).
@@ -572,6 +586,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async {
                     self.registerHotKey()
                     self.statusItem?.updateHotKeyName(preset.displayName)
+                }
+            }
+            .store(in: &cancellables)
+
+        // Choosing "Best" voice accuracy in Settings gets the model ready at once.
+        settings.$voiceAccuracy
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                // @Published fires before the stored value changes; read it on the next tick.
+                DispatchQueue.main.async {
+                    guard let self, self.settings.voiceModelLanguage != nil else { return }
+                    VoiceModelStore.shared.prepare()
                 }
             }
             .store(in: &cancellables)

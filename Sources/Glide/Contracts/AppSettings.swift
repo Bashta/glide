@@ -195,6 +195,9 @@ final class AppSettings: ObservableObject {
     @Published var voiceLocale: String { didSet { defaults.set(voiceLocale, forKey: Keys.voiceLocale) } }
     /// Seconds of silence after which spoken words are sent as an instruction.
     @Published var voiceCommitPause: Double { didSet { defaults.set(voiceCommitPause, forKey: Keys.voicePause) } }
+    /// Who writes the text of a spoken instruction: Cohere Transcribe on this Mac (Apple's text as the
+    /// fallback) or Apple's speech recognition alone.
+    @Published var voiceAccuracy: VoiceAccuracy { didSet { defaults.set(voiceAccuracy.rawValue, forKey: Keys.voiceAccuracy) } }
     @Published var speakReplies: Bool { didSet { defaults.set(speakReplies, forKey: Keys.speak) } }
     @Published var hotKey: HotKeyPreset { didSet { defaults.set(hotKey.rawValue, forKey: Keys.hotKey) } }
     /// Keep drawings on screen after a task finishes (until `clear` or a new task).
@@ -223,12 +226,26 @@ final class AppSettings: ObservableObject {
         voiceLocale = defaults.string(forKey: Keys.voiceLocale) ?? ""
         let pause = defaults.double(forKey: Keys.voicePause)
         voiceCommitPause = pause > 0 ? pause : 0.7
+        voiceAccuracy = VoiceAccuracy(rawValue: defaults.string(forKey: Keys.voiceAccuracy) ?? "") ?? .best
         speakReplies = defaults.bool(forKey: Keys.speak)
         hotKey = HotKeyPreset(rawValue: defaults.string(forKey: Keys.hotKey) ?? "") ?? .controlOptionSpace
         keepAnnotations = defaults.object(forKey: Keys.keepAnnotations) as? Bool ?? true
         pauseOnUserInput = defaults.object(forKey: Keys.pauseOnInput) as? Bool ?? true
         instantCommands = defaults.object(forKey: Keys.instantCommands) as? Bool ?? true
         hasCompletedOnboarding = defaults.bool(forKey: Keys.onboarded)
+    }
+
+    /// The speech locale: the chosen one, else the system's.
+    var speechLocale: Locale {
+        let identifier = voiceLocale.trimmingCharacters(in: .whitespacesAndNewlines)
+        return identifier.isEmpty ? Locale.current : Locale(identifier: identifier)
+    }
+
+    /// The language Cohere Transcribe should write for the speech locale; nil when Apple's text is used
+    /// (the setting is "Apple only", or the model doesn't cover the language).
+    var voiceModelLanguage: String? {
+        guard voiceAccuracy == .best else { return nil }
+        return VoiceModelLanguages.language(forLocaleIdentifier: speechLocale.identifier)
     }
 
     /// The API provider of the selected model, or nil when Claude Code runs it.
@@ -385,6 +402,7 @@ final class AppSettings: ObservableObject {
         static let claudePath = "claudePath"
         static let voiceLocale = "voiceLocale"
         static let voicePause = "voiceCommitPause"
+        static let voiceAccuracy = "voiceAccuracy"
         static let speak = "speakReplies"
         static let hotKey = "hotKey"
         static let keepAnnotations = "keepAnnotations"

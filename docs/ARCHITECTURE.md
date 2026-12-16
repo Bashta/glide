@@ -165,6 +165,17 @@ Most of the time is the model round trip, so the design starts it sooner, shorte
 
 `--bench` and `--dry-run` (see the README) print time to first token, time to first command and turn time, so you can see these effects on your own machine and provider. `--bench <models> --frames` (`FrameBench.swift`) runs a canned seven-step Mail task (no real screen) and prints each step's message size with full lists and with change lists, the size of a synthetic screenshot whole and cropped to the window, and, unless `--offline`, each model's latency and reported prompt tokens for both. `TurnMetrics` also records `settleMs`, the time spent looking again after the first look.
 
+## Voice
+
+`SpeechListener` (`System/SpeechListener.swift`) runs one `AVAudioEngine` input tap for the whole listening session. `SpeechAudioSink` gets every buffer on the tap's thread: it computes the input level for the waveform, keeps a simple voice-activity signal (energy well above an adaptive noise floor) and hands the buffer to the live recognizer and, with Voice accuracy set to Best, to `UtteranceRecorder`.
+
+- **Live words.** On macOS 26 and later `AnalyzerSpeechEngine` feeds Apple's SpeechAnalyzer with a SpeechTranscriber (`progressiveTranscription`: volatile results, revised as audio arrives), converting the tap's buffers to `SpeechAnalyzer.bestAvailableAudioFormat` with an `AVAudioConverter`. A missing language model is installed through `AssetInventory`; until then (and on macOS 14 and 15, or for languages SpeechAnalyzer doesn't support) `LegacySpeechEngine` uses `SFSpeechRecognizer`, replacing its recognition task before the service's one-minute limit. Each utterance gets its own analyzer: at a commit the audio queue switches to a new one at once and the old one is cancelled, because one analyzer's results would have to be split by audio time and its segments start in the silence before the next words.
+- **Commit.** When the live text (letters and digits only) hasn't changed for the pause in Settings and the microphone doesn't hear speech, the utterance is committed and the recognizer starts on the next one.
+- **Final text.** `UtteranceRecorder` keeps the last 35 s as 16 kHz mono Float32 (`AudioRing`) and remembers where the utterance began and where speech was first heard. At a commit `UtteranceAudioWindow.select` picks the samples from 0.3 s before the first speech to the commit; `VoiceModelStore` transcribes them with Cohere Transcribe 2.0 Nano through FluidAudio's `CoherePipeline` (INT8 encoder `cohere_encoder_v3` and FP16 decoder `cohere_decoder_cache_external_v5` on the Neural Engine, clean transcript mode, the language from the speech locale) on the pipeline's actor, off the main actor. `FinalTranscriptDecision.choose` sends the model's text unless the model wasn't ready, missed the 0.8 s deadline (`firstResult(within:)`), or the text looks like a decoding loop or doesn't fit Apple's (word count far off, too many words per second); then Apple's text goes. Utterances are delivered in the order they were spoken, even when a later one is decided first.
+- **Model lifecycle.** `VoiceModelStore.prepare()` downloads the model once (`ModelHub.download`, resumable) to `~/Library/Application Support/Glide/Models`, loads it, and runs one silent transcription so the Neural Engine compile (seconds to minutes, once per build of the app) happens in the background. It runs at launch for people who use voice, when Best is chosen in Settings, and at the first listen; Settings shows its state.
+
+`--transcribe-bench` measures all of this on recorded clips (see the README).
+
 ## Testing
 
 `Tests/GlideCoreTests` covers GlideCore without network or keys:
@@ -174,6 +185,7 @@ Most of the time is the model round trip, so the design starts it sooner, shorte
 - the pure checks: `BatchDrop`, `DoneCheck` and `ElementTargetCheck` (`LoopChecksTests.swift`), `SettleTracker`, `KeyboardTarget`, `SetFocusCheck` and `AddressBarCheck`, `ElementLayers` and `ElementSelection`;
 - the agent loop against mock sessions, perception and executors (`AgentControllerMocks.swift`); the mock executor drops batches after a failure like the real one;
 - `ClaudeSession` against `Fixtures/fake-claude.py`, a scripted stand-in for the CLI;
-- `HTTPModelSession` against `StubServer` / `StubURLProtocol`, an in-process stub that records requests and replays streamed responses, including retries and the effort ladder (`HTTPModelRetryTests.swift`).
+- `HTTPModelSession` against `StubServer` / `StubURLProtocol`, an in-process stub that records requests and replays streamed responses, including retries and the effort ladder (`HTTPModelRetryTests.swift`);
+- the voice decisions (`VoiceTranscriptionTests.swift`): which text is sent, the deadline helper, the model's languages, the audio ring buffer and utterance window, word error rate.
 
 `Tests/GlideUITests` covers the command bar's pure logic in the app target: anchors and snapping, surface precedence, collapse timing, Escape handling, the waveform, and hit testing of on-screen drawings. `WindowCropEncodingTests` checks that the screenshot crop cuts the right part of a frame (Core Image counts from the bottom).
