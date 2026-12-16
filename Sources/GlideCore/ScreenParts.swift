@@ -45,7 +45,8 @@ struct ScreenParts {
 
         if obs.accessibilityAvailable {
             let menu = obs.elements.filter(\.isMenuBarItem)
-            let menuLine = menu.isEmpty ? nil : "menu: " + menu.map { "#\($0.id) \(F.clean($0.label, max: 24))" }.joined(separator: "  ")
+            let menuItems: [String] = menu.map { "#\($0.id) \(F.clean($0.label, max: 24))" }
+            let menuLine: String? = menu.isEmpty ? nil : "menu: " + menuItems.joined(separator: "  ")
             let rest = obs.elements.filter { !$0.isMenuBarItem }
             // When everything is in one layer (a dialog window), there's nothing behind to tell it from.
             let showLayer = rest.contains { $0.layer == nil } || Set(rest.map(\.layer)).count > 1

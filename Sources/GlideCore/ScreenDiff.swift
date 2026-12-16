@@ -94,7 +94,11 @@ public struct ElementIDTracker<Identity: Hashable> {
                     if unique || distance <= Self.nearDistance { pairs.append((n, o, distance)) }
                 }
             }
-            pairs.sort { ($0.distance, $0.new, $0.old) < ($1.distance, $1.new, $1.old) }
+            pairs.sort { a, b in
+                if a.distance != b.distance { return a.distance < b.distance }
+                if a.new != b.new { return a.new < b.new }
+                return a.old < b.old
+            }
             for pair in pairs where ids[pair.new] == nil && !claimed[pair.old] {
                 ids[pair.new] = previous[pair.old].info.id
                 claimed[pair.old] = true
@@ -244,9 +248,9 @@ public struct ScreenListMemory: Sendable {
         guard let base else { return .noBase }
         if forceFull { return .requested }
         guard let section = parts.section, !section.lines.isEmpty else { return .noElementList }
-        let sameScreen = base.pid == obs.pid && base.appName == obs.appName && base.windowTitle == obs.windowTitle
-            && base.canvas == obs.canvas
-        if !sameScreen { return .otherScreen }
+        let sameApp: Bool = base.pid == obs.pid && base.appName == obs.appName
+        let sameWindow: Bool = base.windowTitle == obs.windowTitle && base.canvas == obs.canvas
+        if !sameApp || !sameWindow { return .otherScreen }
         if !baseVisible { return .baseNotVisible }
         if base.changeListsSent >= Self.maxChangeListsPerBase { return .refresh }
         return nil

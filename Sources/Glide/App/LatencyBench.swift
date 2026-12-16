@@ -6,7 +6,8 @@ import GlideCore
 /// on a canned screen. Prints a small table and exits. `--base-url` replaces the provider's base URL for
 /// every API model in the run (e.g. a self-hosted server).
 ///
-/// Uses a few hundred tokens per model from your Claude plan or API account.
+/// Uses a few hundred tokens per model from your Claude plan or API account. With `--frames`, measures
+/// change lists and window crops on a canned multi-step task instead (see `FrameBench`).
 @MainActor
 enum LatencyBench {
     static func run(arguments: [String], settings: AppSettings) async -> Int32 {
@@ -19,6 +20,9 @@ enum LatencyBench {
         var models = [options.modelID ?? settings.model]
         if let list = DebugOptions.value(after: "--bench", in: arguments) {
             models = list.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        if arguments.contains("--frames") {
+            return await FrameBench.run(arguments: arguments, models: models, options: options, settings: settings)
         }
         let needsCLI = models.contains { ModelChoice.apiPreset(for: $0) == nil && !$0.contains("/") }
         _ = await ClaudeCLI.status(override: settings.claudePath) // finds the CLI off the main thread
