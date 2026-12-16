@@ -58,8 +58,16 @@ public final class AgentController: ActionExecutorDelegate {
     /// the batch is dropped (by the executor, see `BatchDrop`, or here for refused lines), and a `done`
     /// in that turn doesn't count. Reset when the next message goes out.
     private var batchFailure: (command: String, error: String)?
-    /// Turns in a row that had a failure; the task stops at `maxFailedTurns`.
+    /// Turns in a row that had a failure and made no progress (the same failure as the turn before, or a
+    /// screen that didn't change); the task stops at `maxFailedTurns`.
     private var consecutiveFailedTurns = 0
+    /// The failure of the last turn that had one, to tell a repeat from a new problem.
+    private var lastFailure: (command: String, error: String)?
+    /// The failure of the batch whose continuation is being prepared; judged once its screen is read.
+    private var drainedFailure: (command: String, error: String)?
+    /// The look (and settle) after a batch, a done check, or the first look of a task or steer. Cancelled
+    /// whenever the task is abandoned, so its in-flight walk frees the perception queue for the next look.
+    private var lookTask: Task<Void, Never>?
     /// How often a `done` was refused in this task (see `DoneCheck`); a second refusal ends the task.
     private var doneRefusals = 0
     /// The last instant scroll, so "again" can repeat it.
@@ -119,6 +127,9 @@ public final class AgentController: ActionExecutorDelegate {
     /// The bundle id of the app that would get an instant command's keys: nil when unknown or when
     /// Freefall itself is in front, so app-specific shortcuts go to the model. The app sets it.
     public var frontmostBundleID: @MainActor () -> String? = { nil }
+    /// Whether Freefall itself is the frontmost app (after Settings, say): instant key shortcuts would land
+    /// in its own windows, so those requests go to the model. The app sets it.
+    public var frontmostIsSelf: @MainActor () -> Bool = { false }
     /// Finds the CLI off the main thread, login shell included, so the session's next launch finds
     /// it in the cache (`ClaudeCLI.makeLaunchConfig` never asks a login shell on the main thread).
     /// Returns whether it was found. Tests replace it.
@@ -174,7 +185,10 @@ public final class AgentController: ActionExecutorDelegate {
 
     public func stop() {
         generation += 1
+        cancelLook()
         executor.cancelAll()
+        // Results and skip notes of the stopped batch must not reach the next task's first screen.
+        _ = executor.takeFeedback()
         executor.isPaused = false
         batchFailure = nil
         clearSteer()
@@ -212,9 +226,11 @@ public final class AgentController: ActionExecutorDelegate {
     public func userTookOver() {
         guard phase.isBusy, phase != .paused, phase != .confirming else { return }
         generation += 1
+        cancelLook()
         executor.cancelAll()
         executor.isPaused = true
         batchFailure = nil
+        drainedFailure = nil
         if turnInFlight {
             ignoredTurns += 1
             session.interrupt()
@@ -244,7 +260,7 @@ public final class AgentController: ActionExecutorDelegate {
             outgoing = .continuation(extraFeedback: [Self.takeoverFeedback])
         }
         phase = session.isRunning ? .thinking : .starting
-        Task { [weak self] in await self?.observeAndSend(outgoing, wantScreenshot: false, generation: gen) }
+        lookTask = Task { [weak self] in await self?.observeAndSend(outgoing, wantScreenshot: false, generation: gen) }
     }
 
     /// Applies new settings: restarts the CLI right away when idle, or before the next task when busy.
@@ -321,6 +337,7 @@ public final class AgentController: ActionExecutorDelegate {
     /// (an app name that isn't installed, say), the request goes to the model with that feedback.
     private func runInstant(_ actions: [Action], instruction: String) {
         generation += 1
+        cancelLook()
         let gen = generation
         resetProgressTracking()
         clearSteer()
@@ -358,12 +375,13 @@ public final class AgentController: ActionExecutorDelegate {
     private func startTask(_ instruction: String, allowInstant: Bool = true) {
         if allowInstant, settings().instantCommands,
            let actions = InstantCommands.actions(for: instruction, frontmostBundleID: frontmostBundleID(),
-                                                 lastScroll: lastInstantScroll) {
+                                                 frontIsSelf: frontmostIsSelf(), lastScroll: lastInstantScroll) {
             runInstant(actions, instruction: instruction)
             return
         }
         lastInstantScroll = nil // "again" after a model task is not about the old scroll.
         generation += 1
+        cancelLook()
         let gen = generation
         stepCount = 0
         formatRetries = 0
@@ -393,7 +411,7 @@ public final class AgentController: ActionExecutorDelegate {
             ignoredTurns = outstandingTurns
             session.interrupt()
         }
-        Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
+        lookTask = Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
     }
 
     /// Launches the CLI for a new task, or restarts it for a fresh conversation when the current one
@@ -460,7 +478,7 @@ public final class AgentController: ActionExecutorDelegate {
         }
         guard phase != .paused else { return } // userResumed() sends it.
         let gen = generation
-        Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
+        lookTask = Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
     }
 
     private func resetProgressTracking() {
@@ -470,6 +488,8 @@ public final class AgentController: ActionExecutorDelegate {
         repeatStreak = 0
         batchFailure = nil
         consecutiveFailedTurns = 0
+        lastFailure = nil
+        drainedFailure = nil
         doneRefusals = 0
     }
 
@@ -495,7 +515,21 @@ public final class AgentController: ActionExecutorDelegate {
         return (notes, false)
     }
 
+    /// Counts a failed turn toward `maxFailedTurns` when it made no progress: it failed the same way as the
+    /// turn before, or the screen (`observation`, read after it) still matches the one it acted on. A turn
+    /// that failed differently and changed the screen resets the count. Returns whether the task should stop.
+    private func failedTurnsExhausted(_ failure: (command: String, error: String), observation: ScreenObservation) -> Bool {
+        drainedFailure = nil
+        let repeated = lastFailure.map { $0.command == failure.command && $0.error == failure.error } ?? false
+        // Screens without a fingerprint can't be compared: count them, as a repeat.
+        let unchanged = ScreenFingerprint.of(observation).map { $0 == lastScreenFingerprint } ?? true
+        lastFailure = failure
+        consecutiveFailedTurns = repeated || unchanged ? consecutiveFailedTurns + 1 : 0
+        return consecutiveFailedTurns >= Self.maxFailedTurns
+    }
+
     private func steer(_ instruction: String) {
+        cancelLook()
         executor.cancelAll()
         if phase == .paused { executor.isPaused = false }
         phaseBeforeConfirm = nil
@@ -512,7 +546,7 @@ public final class AgentController: ActionExecutorDelegate {
                 phase = .starting // It goes out once the CLI is found.
             } else {
                 phase = .thinking
-                Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
+                lookTask = Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
             }
             return
         }
@@ -525,7 +559,7 @@ public final class AgentController: ActionExecutorDelegate {
             steerAwaitsInterruptedResult = true
             scheduleSteerTimeout()
         } else if !steerAwaitsInterruptedResult {
-            Task { [weak self] in await self?.observeAndSend(.steer, wantScreenshot: false, generation: gen) }
+            lookTask = Task { [weak self] in await self?.observeAndSend(.steer, wantScreenshot: false, generation: gen) }
         }
         // Otherwise the combined steer goes out when the interrupted turn's result arrives.
     }
@@ -551,7 +585,12 @@ public final class AgentController: ActionExecutorDelegate {
         steerTimeoutTask = nil
         guard pendingSteer != nil else { return }
         let gen = generation
-        Task { [weak self] in await self?.observeAndSend(.steer, wantScreenshot: false, generation: gen) }
+        lookTask = Task { [weak self] in await self?.observeAndSend(.steer, wantScreenshot: false, generation: gen) }
+    }
+
+    private func cancelLook() {
+        lookTask?.cancel()
+        lookTask = nil
     }
 
     private func clearSteer() {
@@ -581,21 +620,21 @@ public final class AgentController: ActionExecutorDelegate {
         var readStarted = started
         var settleMs: Int?
         if let settle, case .continuation = outgoing, !pendingBatch.isEmpty {
+            // Each look again decides on the screenshot in its own pass (after the walk, one encode), so the
+            // look that ends the settle already carries one under the same policy and isn't read again.
+            let policy = current.screenshotPolicy
+            let threshold = current.sparseElementThreshold
+            let modelAsked = wantScreenshot
+            let screenshotIf: @Sendable (ScreenObservation) -> Bool = { candidate in
+                AgentController.needsScreenshot(policy: policy, modelAsked: modelAsked, observation: candidate,
+                                                sparseThreshold: threshold)
+            }
             guard let settled = await self.settle(settle.plan, baseline: lastScreenFingerprint, batchEnded: settle.batchEnded,
-                                                  first: (observation, started), generation: gen) else { return }
+                                                  first: (observation, started), generation: gen,
+                                                  screenshotIf: screenshotIf) else { return }
             if settled.reads > 1 {
                 observation = settled.observation
                 readStarted = settled.lastReadStarted
-                // Without Screen Recording one more pass would only read the same tree again.
-                let wantsShot = observation.screenRecordingAvailable
-                    && Self.needsScreenshot(policy: current.screenshotPolicy, modelAsked: wantScreenshot,
-                                            observation: observation, sparseThreshold: current.sparseElementThreshold)
-                if wantsShot {
-                    // The looks again skip the screenshot; the screen that goes out gets one under the same policy.
-                    readStarted = clock.now
-                    guard let withScreenshot = await observeOnce(current, modelAsked: wantScreenshot, generation: gen) else { return }
-                    observation = withScreenshot
-                }
                 settleMs = Self.milliseconds(started.duration(to: readStarted))
             }
         }
@@ -631,11 +670,12 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     /// Looks at the screen on `plan`'s schedule until it shows the batch's effect (or `goal` is met) or the
-    /// plan runs out; the continuation and the done check share it. Looks after `first` carry no
-    /// screenshot. nil when a stop or steer abandoned the task meanwhile.
+    /// plan runs out; the continuation and the done check share it. Looks after `first` carry a screenshot
+    /// only when `screenshotIf` asks for one. nil when a stop or steer abandoned the task meanwhile.
     private func settle(_ plan: SettleTracker.Plan, baseline: Int?, batchEnded: ContinuousClock.Instant,
                         first: (observation: ScreenObservation, started: ContinuousClock.Instant)?, generation gen: Int,
-                        goal: ((ScreenObservation) -> Bool)? = nil) async -> Settled? {
+                        goal: ((ScreenObservation) -> Bool)? = nil,
+                        screenshotIf: (@Sendable (ScreenObservation) -> Bool)? = nil) async -> Settled? {
         let clock = ContinuousClock()
         var tracker = SettleTracker(baseline: baseline, plan: plan)
         var observation: ScreenObservation
@@ -657,7 +697,11 @@ public final class AgentController: ActionExecutorDelegate {
                 try? await Task.sleep(for: pause)
                 guard gen == generation else { return nil }
                 started = clock.now
-                observation = await perception.observe(includeScreenshot: false)
+                if let screenshotIf {
+                    observation = await perception.observe(screenshotIf: screenshotIf)
+                } else {
+                    observation = await perception.observe(includeScreenshot: false)
+                }
                 guard gen == generation else { return nil }
             }
         }
@@ -684,6 +728,12 @@ public final class AgentController: ActionExecutorDelegate {
             let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback())
             text = TurnMessage.steer(instruction, observation: screen)
         case let .continuation(extraFeedback):
+            if let failure = drainedFailure, failedTurnsExhausted(failure, observation: observation) {
+                pendingBatch = []
+                ui.agentSaid("I stopped: commands kept failing. The last one, “\(failure.command)”, failed: \(failure.error)")
+                finishTask()
+                return
+            }
             let progress = progressNotes(for: observation, afterBatch: pendingBatch)
             pendingBatch = []
             if progress.stop {
@@ -694,6 +744,8 @@ public final class AgentController: ActionExecutorDelegate {
             let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback() + extraFeedback + progress.notes)
             text = TurnMessage.continuation(observation: screen)
         case let .formatReminder(problems):
+            // The next batch acts on this screen: the done check and the settle compare with it.
+            lastScreenFingerprint = ScreenFingerprint.of(observation)
             let screen = ObservationFormatter.format(observation, feedback: executor.takeFeedback())
             text = TurnMessage.formatReminder(observation: screen, problems: problems)
         }
@@ -779,6 +831,11 @@ public final class AgentController: ActionExecutorDelegate {
         var notRun: [String] = []
         /// The target of an `open` in this batch: later commands probably go to that app.
         var openedApp: String?
+        /// No command touching the UI came after that `open`. A later click or key may hand off to another
+        /// app on purpose (Calendar's Join opens Zoom), so only then must the opened app be in front.
+        var openIsLastUI = false
+        /// The opened app the done check expects in front.
+        var doneCheckApp: String? { openIsLastUI ? openedApp : nil }
         /// The commands of this turn that touch the UI (for spotting a batch that repeats without effect).
         var uiActions: [Action] = []
     }
@@ -892,9 +949,13 @@ public final class AgentController: ActionExecutorDelegate {
             turn.lastConfirm = text
         case let .open(target):
             turn.openedApp = target
+            turn.openIsLastUI = true
             turn.lastConfirm = nil
         default:
-            if action.touchesUI { turn.lastConfirm = nil }
+            if action.touchesUI {
+                turn.lastConfirm = nil
+                turn.openIsLastUI = false
+            }
         }
         executor.enqueue(action)
         setWorkingPhase(.acting)
@@ -954,19 +1015,15 @@ public final class AgentController: ActionExecutorDelegate {
         guard gen == generation else { return }
         // Read live: a command can fail during the drain, after `finished` was copied.
         let failure = batchFailure
-        if let failure {
-            consecutiveFailedTurns += 1
-            if consecutiveFailedTurns >= Self.maxFailedTurns {
-                ui.agentSaid("I stopped: commands kept failing. The last one, “\(failure.command)”, failed: \(failure.error)")
-                finishTask()
-                return
-            }
-        } else if finished.sawUIAction {
+        drainedFailure = nil
+        if failure == nil, finished.sawUIAction {
             consecutiveFailedTurns = 0
+            lastFailure = nil
         }
         if finished.sawDone, failure == nil {
             if finished.sawUIAction,
-               DoneCheck.needsCheck(lastUIAction: finished.uiActions.last, openedApp: finished.openedApp) {
+               DoneCheck.needsCheck(lastUIAction: finished.uiActions.last, openedApp: finished.doneCheckApp,
+                                    focused: screenForGate?.elements.first(where: \.focused)) {
                 verifyDone(finished, generation: gen)
             } else {
                 finishTask()
@@ -986,7 +1043,8 @@ public final class AgentController: ActionExecutorDelegate {
         guard stepCount < current.maxStepsPerTask else {
             ui.agentSaid("I paused after \(stepCount) steps. Say \"keep going\" to continue.")
             lastTaskHitStepLimit = true
-            finishTask()
+            // "keep going" should still hear what the last batch did.
+            finishTask(keepFeedback: true)
             return
         }
         stepCount += 1
@@ -996,15 +1054,22 @@ public final class AgentController: ActionExecutorDelegate {
             outgoing = .formatReminder(problems: problems)
         } else {
             outgoing = .continuation(extraFeedback: problems)
+            // Judged with the screen read after the batch (`failedTurnsExhausted`), when it goes out.
+            drainedFailure = failure
         }
         pendingBatch = finished.uiActions
         let batchEnded = ContinuousClock.now
         let firstLookMs = finished.sawUIAction ? max(0, current.settleDelayMs) : 0
-        // Look again while the screen looks unchanged, unless nothing in the batch would show or a command
-        // failed (the model hears about that anyway).
+        // Look again while the screen looks unchanged, unless nothing in the batch would show, a command
+        // failed (the model hears about that anyway), or the element tree can't show the effect (a point
+        // click or drag on a canvas, a sparse screen where pixels matter): those looks would only run to the cap.
+        let sparse = screenForGate.map {
+            Self.needsScreenshot(policy: .auto, modelAsked: false, observation: $0, sparseThreshold: current.sparseElementThreshold)
+        } ?? true
         let settle = !onlyInvalid && failure == nil && SettleTracker.expectsVisibleChange(finished.uiActions)
+            && SettleTracker.treeCanShowEffect(of: finished.uiActions, actedOnSparseScreen: sparse)
             ? (plan: continuationSettlePlan(after: finished.uiActions), batchEnded: batchEnded) : nil
-        Task { [weak self] in
+        lookTask = Task { [weak self] in
             if firstLookMs > 0 {
                 // Let the UI catch up before looking; a stop or steer abandons this via the generation.
                 try? await Task.sleep(for: .milliseconds(firstLookMs))
@@ -1026,7 +1091,8 @@ public final class AgentController: ActionExecutorDelegate {
             notes.append("\(finished.ignoredAfterEnd) line(s) after \(closedBy) were not run\(advice)")
         }
         if finished.sawDone, let failure {
-            notes.append("your done was not accepted because “\(failure.command)” did not run; the task is not finished")
+            notes.append("your done was not accepted because “\(failure.command)” did not run; check the screen: if the "
+                         + "earlier commands already did the task, reply with done alone; don't repeat a step that may have worked")
         }
         return notes
     }
@@ -1042,14 +1108,17 @@ public final class AgentController: ActionExecutorDelegate {
         let batchEnded = ContinuousClock.now
         let firstLookMs = max(0, current.settleDelayMs)
         let lastUIAction = finished.uiActions.last
-        let openedApp = finished.openedApp
+        let openedApp = finished.doneCheckApp
+        // The app the executor's `open` actually brought forward: matched by pid, whatever its localized name.
+        let openedPID = openedApp == nil ? nil : executor.openedAppPID
+        let focused = screenForGate?.elements.first(where: \.focused)
         let threshold = current.sparseElementThreshold
         let plan = SettleTracker.Plan(recheckWaits: [doneCheckInterval], quiet: nil, cap: doneCheckTimeout)
         func refusal(_ observation: ScreenObservation) -> String? {
             DoneCheck.refusal(lastUIAction: lastUIAction, before: before, after: observation, openedApp: openedApp,
-                              sparseThreshold: threshold)
+                              openedPID: openedPID, focused: focused, sparseThreshold: threshold)
         }
-        Task { [weak self] in
+        lookTask = Task { [weak self] in
             if firstLookMs > 0 { try? await Task.sleep(for: .milliseconds(firstLookMs)) }
             guard let self, gen == self.generation else { return }
             guard let check = await self.settle(plan, baseline: before, batchEnded: batchEnded, first: nil, generation: gen,
@@ -1060,7 +1129,7 @@ public final class AgentController: ActionExecutorDelegate {
             }
             guard self.doneRefusals == 0 else {
                 self.ui.agentSaid("I'm not certain the last step worked.")
-                self.finishTask()
+                self.finishTask() // also drops the batch's feedback, so it can't reach the next task
                 return
             }
             self.doneRefusals += 1
@@ -1081,7 +1150,11 @@ public final class AgentController: ActionExecutorDelegate {
         }
     }
 
-    private func finishTask() {
+    /// Ends the task. The executor's leftover feedback (results, failures, skip notes) is dropped so it can't
+    /// reach an unrelated next task's first screen, unless `keepFeedback` (the step-limit pause, where
+    /// "keep going" continues the same work).
+    private func finishTask(keepFeedback: Bool = false) {
+        if !keepFeedback { _ = executor.takeFeedback() }
         executor.isPaused = false
         phase = .idle
         ui.agentActivity(nil)
@@ -1125,7 +1198,9 @@ public final class AgentController: ActionExecutorDelegate {
 
     private func endTaskWithError(_ message: String) {
         generation += 1
+        cancelLook()
         executor.cancelAll()
+        _ = executor.takeFeedback()
         executor.isPaused = false
         clearSteer()
         unsentTaskInstruction = nil

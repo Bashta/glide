@@ -13,11 +13,17 @@ public enum InstantCommands {
     /// - Parameters:
     ///   - frontmostBundleID: The app that will get the keys (nil when unknown: app-specific
     ///     shortcuts then go to the model).
+    ///   - frontIsSelf: Freefall itself is in front (after Settings): every key shortcut would land in its
+    ///     own windows ("paste" into a Settings field), so they all go to the model, which hands activation
+    ///     back first. Scrolls and `open` stay instant.
     ///   - lastScroll: The last instant scroll and when it ran, for "again" / "more".
-    public static func actions(for instruction: String, frontmostBundleID: String? = nil,
+    public static func actions(for instruction: String, frontmostBundleID: String? = nil, frontIsSelf: Bool = false,
                                lastScroll: (at: Date, dy: Int)? = nil, now: Date = Date()) -> [Action]? {
         let text = normalized(instruction)
         guard !text.isEmpty, text.count <= 60 else { return nil }
+        if frontIsSelf, globalShortcuts[text] != nil || tabShortcuts[text] != nil || browserShortcuts[text] != nil {
+            return nil
+        }
         if let keys = globalShortcuts[text] { return [.key([keys])] }
         // A gated phrase never falls through to `open` or `scroll` ("new tab" in Mail is not "open tab").
         if let keys = tabShortcuts[text] {

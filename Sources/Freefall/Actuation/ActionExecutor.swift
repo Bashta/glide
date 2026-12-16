@@ -67,6 +67,8 @@ final class ActionExecutor: ActionExecuting {
     private var lastExactApproval: (prompt: String, uptime: TimeInterval)?
     /// Drops the rest of the batch after a failure or a "no", until `takeFeedback` or `cancelAll`.
     private var batchDrop = BatchDrop()
+    /// The app this batch's last `open` brought forward, for the agent loop's done check.
+    private(set) var openedAppPID: Int32?
     /// Set when an `open` returned before its app came to the front: keys wait for that app (see
     /// `ensureKeyboardTarget`). It ends when the app is in front, at the next observation, when the
     /// agent loop reads the feedback (`takeFeedback`, the end of a batch or instant run), on
@@ -153,6 +155,7 @@ final class ActionExecutor: ActionExecuting {
         precedingConfirm = nil
         approvedPasswordFields.removeAll()
         lastExactApproval = nil
+        openedAppPID = nil
         resumePauseWaiters() // a paused (now stale) worker wakes up and exits
         resumeDrainWaiters()
     }
@@ -162,6 +165,13 @@ final class ActionExecutor: ActionExecuting {
         if let note = batchDrop.takeNote() { items.append(note) }
         feedback.removeAll()
         keyboardHold = nil // the batch is over; the next one starts from a fresh look
+        openedAppPID = nil
+        // A `confirm` covers the next action of its own batch only. One whose action never ran (the line
+        // after it was refused before reaching the queue) must not carry into the next turn.
+        confirmApprovedAt = nil
+        confirmCoversPassword = false
+        approvedConfirmText = nil
+        precedingConfirm = nil
         return items
     }
 
@@ -674,6 +684,7 @@ final class ActionExecutor: ActionExecuting {
     private func adoptOpenResult(_ result: AppLauncher.OpenResult, note: String?, generation gen: Int) {
         var message = result.message
         if let note { message += " (\(note))" }
+        openedAppPID = result.pid
         if let pending = result.notFrontmost {
             keyboardHold = KeyboardTarget.Hold(pid: pending.pid, name: pending.name,
                                                observationStamp: resolver.lastObservation?.timestamp, generation: gen,
@@ -703,13 +714,24 @@ final class ActionExecutor: ActionExecuting {
             }
             await prepareKeyboard()
             try Task.checkCancellation()
-            // The part ends with its Return: check what it would press first, once the keyboard is back
-            // with the app (a password question just asked leaves the focus in Freefall's panel, which
-            // reads as unknown). A paste inserts newlines as text and presses nothing.
-            if !pastes, part.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
+            // The part ends with its Return: check what it would press, once the keyboard is back with the
+            // app (a password question just asked leaves the focus in Freefall's panel, which reads as
+            // unknown), and after the text before it is in: typing can enable a default button ("Type the
+            // name to confirm" sheets, a Send that stays disabled while empty). A paste inserts newlines as
+            // text and presses nothing.
+            if !pastes, let newline = part.firstIndex(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) {
+                let before = String(part[..<newline])
+                if !before.isEmpty {
+                    await input.type(before)
+                    await settle(Self.keySettle)
+                    await prepareKeyboard()
+                    try Task.checkCancellation()
+                }
                 try await checkLiveKeyTarget("return", generation: gen)
+                await input.type(String(part[newline...]))
+            } else {
+                await input.type(part)
             }
-            await input.type(part)
         }
         await settle(Self.typeSettle)
     }
@@ -744,7 +766,17 @@ final class ActionExecutor: ActionExecuting {
         let appName = NSWorkspace.shared.frontmostApplication?.localizedName ?? "the app"
         guard let question = LiveKeyCheck.question(key: key, target: target, appName: appName) else { return }
         if let confirm = precedingConfirm, question.isCovered(byConfirm: confirm) { return }
-        try await requireExactApproval(question.text, generation: gen)
+        // A guarded shortcut just approved covers the default button it brings up when its executor-written
+        // prompt names it ("Empty the Trash (⇧⌘⌫)?" then Return on Finder's “Empty Trash”). Used up here: one
+        // approval, one press. Model-written confirms never take this route.
+        if let last = lastExactApproval, ProcessInfo.processInfo.systemUptime - last.uptime < Self.approvalWindow,
+           question.isCovered(byConfirm: last.prompt) {
+            lastExactApproval = nil
+            return
+        }
+        // Every risky press is approved on its own: an identical question later (a second Send) asks again.
+        try await askUser(question.text, generation: gen)
+        lastExactApproval = nil
         await prepareKeyboard() // a question takes the keyboard
         try Task.checkCancellation()
     }

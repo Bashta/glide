@@ -336,17 +336,48 @@ final class AgentControllerTests: XCTestCase {
     }
 
     func testLookingAgainKeepsTheScreenshotPolicy() async {
+        settings.screenshotPolicy = .always
+        perception.singlePassScreenshotIf = true
         controller.settleCap = .milliseconds(1000) // The screen changes; room so a slow machine still sees it before the cap.
-        perception.elementCount = 3 // Sparse: `.auto` attaches a screenshot.
-        perception.windowTitleForCall = { $0 >= 5 ? "Sheet" : "Game" }
+        perception.windowTitleForCall = { $0 >= 4 ? "Sheet" : "Compose" }
         await startTask()
         session.reply("click #3\n")
         await waitUntil("second message") { session.sent.count == 2 }
-        // Task and first look decide on the screenshot in their pass; the looks again (one change, one quiet)
-        // skip it; the screen that goes out is read once more with one.
-        XCTAssertEqual(perception.calls, [false, true, false, true, false, false, false, true])
+        // Each look again decides on the screenshot in its own pass, so the one that ends the settle (the quiet
+        // look) goes out as is: no extra pass to read the tree again for a screenshot.
+        XCTAssertEqual(perception.calls, [true, true, true, true, true])
         XCTAssertNotNil(session.sent[1].image)
         XCTAssertTrue(session.sentTexts[1].contains("Sheet"))
+    }
+
+    func testASparseScreenIsNotLookedAtAgain() async {
+        perception.elementCount = 3 // Sparse: pixels matter, and the tree may not show the click's effect.
+        perception.fixedWindowTitle = "Game"
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        XCTAssertEqual(perception.calls, [false, true, false, true], "task and one look, each with its screenshot")
+        XCTAssertNotNil(session.sent[1].image)
+    }
+
+    func testAPointClickIsNotLookedAtAgain() async {
+        perception.fixedWindowTitle = "Canvas"
+        await startTask()
+        session.reply("click 400,300\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        XCTAssertEqual(perception.calls.count, 2, "a canvas click changes pixels the tree can't show")
+    }
+
+    func testAStopCancelsTheLookInFlight() async {
+        await startTask()
+        perception.holdNext = true
+        session.reply("click #3\n")
+        await waitUntil("first look") { perception.isHolding }
+        controller.stop()
+        perception.release()
+        await waitUntil("cancelled") { perception.cancelledCalls == 1 }
+        await settle()
+        XCTAssertEqual(session.sent.count, 1)
     }
 
     func testWithoutScreenRecordingTheSettledScreenIsNotReadAgain() async {
@@ -613,7 +644,7 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertNotEqual(controller.phase, .idle, "the done of a failed turn doesn't count")
         let message = session.sentTexts[1]
         XCTAssertTrue(message.contains("#1 is covered by Dialog"), message)
-        XCTAssertTrue(message.contains("skipped 2 later command(s) because “Click #1” failed; the task is not finished. Skipped: Type “x”; Press return"), message)
+        XCTAssertTrue(message.contains("skipped 2 later command(s) because “Click #1” failed; don't repeat a step that may have worked. Skipped: Type “x”; Press return"), message)
         XCTAssertTrue(message.contains("your done was not accepted"), message)
 
         session.reply("click #2\ndone")
@@ -654,6 +685,7 @@ final class AgentControllerTests: XCTestCase {
     }
 
     func testAnInstantCommandAfterATaskThatEndedOnAFailureRuns() async {
+        perception.fixedWindowTitle = "Same" // failures that change nothing
         await startTask()
         for turn in 1...3 {
             executor.failNext = "failure \(turn)"
@@ -693,6 +725,7 @@ final class AgentControllerTests: XCTestCase {
     }
 
     func testFailuresInThreeTurnsInARowEndTheTask() async {
+        perception.fixedWindowTitle = "Same" // failures that change nothing
         await startTask()
         for turn in 1...2 {
             executor.failNext = "failure \(turn)"
@@ -714,6 +747,83 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertEqual(ui.said.last, "I stopped: commands kept failing. The last one, “Click #1”, failed: #1 is covered")
     }
 
+    func testDifferentFailuresThatChangeTheScreenDontEndTheTask() async {
+        await startTask() // every look shows a new screen
+        for turn in 1...4 {
+            executor.failNext = "failure \(turn)"
+            session.reply("set #\(turn) \"x\"\n")
+            await waitUntil("turn \(turn)") { session.sent.count == turn + 1 }
+        }
+        XCTAssertNotEqual(controller.phase, .idle, "each turn made progress")
+        XCTAssertFalse(ui.said.contains { $0.hasPrefix("I stopped") })
+    }
+
+    func testTheSameFailureRepeatedEndsTheTaskEvenIfTheScreenChanges() async {
+        await startTask()
+        for turn in 1...3 {
+            executor.failNext = "#1 is covered"
+            session.reply("click #1\n")
+            await waitUntil("turn \(turn)") { session.sent.count == turn + 1 }
+        }
+        executor.failNext = "#1 is covered"
+        session.reply("click #1\n")
+        await waitUntil("stopped") { controller.phase == .idle }
+        XCTAssertEqual(session.sent.count, 4, "the first failure changed the screen; the three repeats count")
+        XCTAssertEqual(ui.said.last, "I stopped: commands kept failing. The last one, “Click #1”, failed: #1 is covered")
+    }
+
+    func testAStoppedTaskLeavesNoFeedbackForTheNextOne() async {
+        perception.fixedWindowTitle = "Same"
+        await startTask()
+        for turn in 1...3 {
+            executor.failNext = "#5 is disabled"
+            session.reply("click #5\ntype \"x\"\n")
+            if turn < 3 { await waitUntil("turn \(turn)") { session.sent.count == turn + 1 } }
+        }
+        await waitUntil("stopped") { controller.phase == .idle }
+        controller.submit("write an email to Bob", source: .typed)
+        await waitUntil("next task") { session.sent.count == 4 }
+        let first = session.sentTexts[3]
+        XCTAssertFalse(first.contains("#5 is disabled"), first)
+        XCTAssertFalse(first.contains("skipped"), first)
+    }
+
+    func testStopDropsTheBatchFeedback() async {
+        await startTask()
+        session.reply("click #1\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        executor.pendingFeedback = ["User declined: Click “Send” in TestApp?"]
+        controller.stop()
+        controller.submit("open notes", source: .typed)
+        await waitUntil("next task") { session.sent.count == 3 }
+        XCTAssertFalse(session.sentTexts[2].contains("User declined"), session.sentTexts[2])
+    }
+
+    func testTheStepLimitPauseKeepsTheFeedbackForKeepGoing() async {
+        settings.maxStepsPerTask = 0
+        await startTask()
+        executor.failNext = "#1 is covered"
+        session.reply("click #1\n")
+        await waitUntil { controller.phase == .idle }
+        controller.submit("keep going", source: .voice)
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].contains("#1 is covered"), session.sentTexts[1])
+    }
+
+    func testADoneAfterAFormatReminderComparesWithTheReminderScreen() async {
+        controller.doneCheckTimeout = .milliseconds(40)
+        controller.doneCheckInterval = .milliseconds(10)
+        perception.windowTitleForCall = { $0 == 1 ? "A" : ($0 == 2 ? "B" : "C") }
+        await startTask()
+        session.reply("click #3\n") // the page is still loading: B
+        await waitUntil("continuation") { session.sent.count == 2 }
+        session.reply("key cmd+bogus\n") // only an invalid line: a reminder with a fresh look, C
+        await waitUntil("reminder") { session.sent.count == 3 }
+        session.reply("click #7\ndone") // changes nothing
+        await waitUntil("refusal") { session.sent.count == 4 }
+        XCTAssertTrue(session.sentTexts[3].contains("the screen didn't change after “Click #7”"), session.sentTexts[3])
+    }
+
     func testAFailedDrawingDoesNotBlockDone() async {
         await startTask("where is send?")
         let circle = Action.annotate(Annotation(kind: .circle, target: .element(4)))
@@ -725,6 +835,32 @@ final class AgentControllerTests: XCTestCase {
     }
 
     // MARK: Checking done
+
+    func testAnOpenFollowedByAClickMayLeaveAnotherAppInFront() async {
+        await startTask("join my next meeting")
+        session.reply("open \"Calendar\"\nclick #14\ndone") // Join brings zoom.us to the front, as it should
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(session.sent.count, 1, "the done is accepted")
+    }
+
+    func testAnOpenedAppIsRecognizedByPidWhateverItsName() async {
+        controller.doneCheckTimeout = .milliseconds(40)
+        controller.doneCheckInterval = .milliseconds(10)
+        perception.appName = "Nachrichten" // Messages on a German Mac
+        perception.pid = 42
+        executor.openedAppPID = 42
+        await startTask("open messages")
+        session.reply("open \"Messages\"\ndone")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(session.sent.count, 1)
+
+        executor.openedAppPID = 7
+        controller.submit("open messages again", source: .typed)
+        await waitUntil("second task") { session.sent.count == 2 }
+        session.reply("open \"Messages\"\ndone")
+        await waitUntil("refusal") { session.sent.count == 3 }
+        XCTAssertTrue(session.sentTexts[2].contains("“Messages” is not in front (Nachrichten is)"), session.sentTexts[2])
+    }
 
     func testDoneAfterAnUnchangedScreenIsRefusedOnce() async {
         controller.doneCheckTimeout = .milliseconds(60)
@@ -817,6 +953,14 @@ final class AgentControllerTests: XCTestCase {
         controller.submit("refresh", source: .voice)
         await waitUntil("model asked") { session.sent.count == 1 }
         XCTAssertTrue(executor.enqueued.isEmpty, "⌘R would be Reply in Mail")
+    }
+
+    func testShortcutsGoToTheModelWhenFreefallIsInFront() async {
+        settings.instantCommands = true
+        controller.frontmostIsSelf = { true }
+        controller.submit("paste", source: .voice)
+        await waitUntil("model asked") { session.sent.count == 1 }
+        XCTAssertTrue(executor.enqueued.isEmpty, "⌘V would land in Freefall's own Settings")
     }
 
     func testBrowserShortcutRunsInstantlyInABrowser() async {

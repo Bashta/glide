@@ -102,9 +102,15 @@ enum RiskGate {
     /// Small words a confirm may leave out ("Delete account" is covered by "Delete my account?").
     private static let waiverStopwords: Set<String> = ["to", "the", "a", "an", "your", "my", "now", "this", "it"]
 
-    /// The words of a risky label a confirm must repeat: all of them but the stopwords.
+    /// The words of a risky label a confirm must repeat: all of them but the stopwords. Hints that web
+    /// apps put in a button's accessible name are left out: a parenthesized or bracketed part and anything
+    /// from a modifier glyph on ("Send (⌘Enter)" needs only "send").
     static func waiverWords(_ label: String) -> Set<String> {
-        Set(words(label)).subtracting(waiverStopwords)
+        var core = String(String.UnicodeScalarView(label.unicodeScalars.filter { $0.properties.generalCategory != .format }))
+        core = core.replacingOccurrences(of: #"\([^)]*\)|\[[^\]]*\]"#, with: " ", options: .regularExpression)
+        if let glyph = core.firstIndex(where: { "⌘⌥⇧⌃".contains($0) }) { core = String(core[..<glyph]) }
+        let needed = Set(words(core)).subtracting(waiverStopwords)
+        return needed.isEmpty ? Set(words(label)).subtracting(waiverStopwords) : needed
     }
 
     /// Whether a model-written `confirm` names the same step as the gate's question, so asking again

@@ -28,7 +28,7 @@ final class LoopChecksTests: XCTestCase {
         drop.drop(.say("Sent!"))
         drop.start(.declined, dropping: []) // the first reason is kept
         let note = drop.takeNote()
-        XCTAssertEqual(note, "skipped 3 later command(s) because “Click #1” failed; the task is not finished. Skipped: Type “x”; Press return; Sent!")
+        XCTAssertEqual(note, "skipped 3 later command(s) because “Click #1” failed; don't repeat a step that may have worked. Skipped: Type “x”; Press return; Sent!")
         XCTAssertFalse(drop.isDropping, "reading the note ends the dropping")
         XCTAssertNil(drop.takeNote())
     }
@@ -39,13 +39,13 @@ final class LoopChecksTests: XCTestCase {
         drop.start(.failed("Click #12"), dropping: (1...6).map { _ in Action.type(long) })
         let note = drop.takeNote() ?? ""
         let shown = ObservationFormatter.format(screen(), feedback: [note])
-        XCTAssertTrue(shown.contains("the task is not finished"), "the screen block cuts lines at 200 characters")
+        XCTAssertTrue(shown.contains("don't repeat a step that may have worked"), "the screen block cuts lines at 200 characters")
     }
 
     func testGateQuestionsAreNotListedAsSkippedCommands() {
         var drop = BatchDrop()
         drop.start(.failed("Click #1"), dropping: [.confirm("Click “Send” in Mail?"), click(9)])
-        XCTAssertEqual(drop.takeNote(), "skipped 1 later command(s) because “Click #1” failed; the task is not finished. Skipped: Click #9")
+        XCTAssertEqual(drop.takeNote(), "skipped 1 later command(s) because “Click #1” failed; don't repeat a step that may have worked. Skipped: Click #9")
     }
 
     func testDeclineNoteAndLongLists() {
@@ -140,6 +140,30 @@ final class LoopChecksTests: XCTestCase {
         XCTAssertNotNil(refusal(opened: "Notes", front: "Rechner", bundleID: nil))
     }
 
+    func testAnOpenedAppMatchesByPid() {
+        var after = screen(app: "Nachrichten")
+        after.bundleID = "com.apple.MobileSMS"
+        after.pid = 42
+        func refusal(pid: Int32?) -> String? {
+            DoneCheck.refusal(lastUIAction: .open("Messages"), before: nil, after: after, openedApp: "Messages",
+                              openedPID: pid, sparseThreshold: 12)
+        }
+        XCTAssertNil(refusal(pid: 42), "the app the launcher brought forward is in front")
+        XCTAssertEqual(refusal(pid: 7), "“Messages” is not in front (Nachrichten is)")
+        XCTAssertNotNil(refusal(pid: nil), "without a pid only the name is compared")
+    }
+
+    func testReturnInATextAreaIsNotACommit() {
+        let area = UIElementInfo(id: 1, role: "AXTextArea", label: "", frame: .zero, focused: true)
+        let field = UIElementInfo(id: 1, role: "AXTextField", label: "", frame: .zero, focused: true)
+        let returnKey = Action.key([KeyCombo(key: "return")])
+        XCTAssertFalse(DoneCheck.needsCheck(lastUIAction: returnKey, openedApp: nil, focused: area), "it types a newline")
+        XCTAssertFalse(DoneCheck.needsCheck(lastUIAction: .key([KeyCombo(modifiers: [.shift], key: "return")]), openedApp: nil, focused: area))
+        XCTAssertTrue(DoneCheck.needsCheck(lastUIAction: .key([KeyCombo(modifiers: [.command], key: "return")]), openedApp: nil, focused: area))
+        XCTAssertTrue(DoneCheck.needsCheck(lastUIAction: returnKey, openedApp: nil, focused: field))
+        XCTAssertTrue(DoneCheck.needsCheck(lastUIAction: returnKey, openedApp: nil))
+    }
+
     func testOnlyCommitsAndAppOpensNeedACheck() {
         XCTAssertTrue(DoneCheck.needsCheck(lastUIAction: click(1), openedApp: nil))
         XCTAssertTrue(DoneCheck.needsCheck(lastUIAction: .type("x"), openedApp: "Mail"))
@@ -154,6 +178,9 @@ final class LoopChecksTests: XCTestCase {
         let prompt = SystemPrompt.base
         XCTAssertTrue(prompt.contains("Use only ids from the latest <screen>; never guess one"))
         XCTAssertTrue(prompt.contains("(disabled)"))
+        XCTAssertTrue(prompt.contains("you may still click one right after the command that enables it"),
+                      "a Send that turns on once the text is typed can be clicked in the same reply")
+        XCTAssertFalse(prompt.contains("can't be used yet"))
         XCTAssertTrue(prompt.contains("If a command fails, the rest of that reply, `done` included, is skipped"))
         XCTAssertTrue(prompt.contains("lines after it are not run"))
         XCTAssertTrue(prompt.contains("follows the user's language"))

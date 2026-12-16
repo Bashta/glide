@@ -19,6 +19,14 @@ final class InstantCommandsTests: XCTestCase {
         }
     }
 
+    func testShortcutsGoToTheModelWhenFreefallIsInFront() {
+        for text in ["paste", "undo", "select all", "save", "new tab", "reload"] {
+            XCTAssertNil(InstantCommands.actions(for: text, frontmostBundleID: "com.apple.Safari", frontIsSelf: true), text)
+        }
+        XCTAssertEqual(InstantCommands.actions(for: "scroll down", frontIsSelf: true), [.scroll(nil, dx: 0, dy: 5)])
+        XCTAssertEqual(InstantCommands.actions(for: "open Safari", frontIsSelf: true), [.open("Safari")])
+    }
+
     func testShortcutsAndScrolling() {
         XCTAssertNil(InstantCommands.actions(for: "New tab"), "unknown app: ⌘T may not mean a tab")
         XCTAssertEqual(InstantCommands.actions(for: "New tab", frontmostBundleID: "com.apple.Safari"),

@@ -248,6 +248,8 @@ private final class PerceptionAXTraversal {
         var needsLabel: Bool
         var layer: ElementLayer?
         var dialogIndex: Int?
+        /// The full length of `value` (see `PerceptionAXNode.valueLength`).
+        var valueLength: Int? = nil
     }
 
     /// The title and texts of one sheet, dialog or popover, gathered while walking it.
@@ -521,7 +523,8 @@ private final class PerceptionAXTraversal {
                           frame: frame, enabled: node.enabled, focused: focused, selected: node.selected,
                           isMenuBarItem: item.context == .menuBar && role == "AXMenuBarItem",
                           inOpenMenu: inMenu, tier: .interactive, needsLabel: false,
-                          layer: layer, dialogIndex: dialogIndex))
+                          layer: layer, dialogIndex: dialogIndex,
+                          valueLength: PerceptionAX.valueRoles.contains(role) ? node.valueLength : nil))
             switch role {
             case "AXMenuBarItem", "AXMenuItem":
                 // Only a selected (highlighted) entry has its menu or submenu open.
@@ -712,7 +715,8 @@ private final class PerceptionAXTraversal {
         add(Candidate(element: element, role: node.role, subrole: node.subrole, label: PerceptionAX.label(of: node),
                       value: PerceptionAX.valueRoles.contains(node.role) ? node.value : nil, frame: visible,
                       enabled: node.enabled, focused: true, selected: node.selected, isMenuBarItem: false,
-                      inOpenMenu: false, tier: .interactive, needsLabel: false, layer: nil, dialogIndex: nil))
+                      inOpenMenu: false, tier: .interactive, needsLabel: false, layer: nil, dialogIndex: nil,
+                      valueLength: PerceptionAX.valueRoles.contains(node.role) ? node.valueLength : nil))
     }
 
     @discardableResult
@@ -760,7 +764,8 @@ private final class PerceptionAXTraversal {
                                     label: candidate.label, value: candidate.value, frame: candidate.frame,
                                     enabled: candidate.enabled, focused: candidate.focused,
                                     selected: candidate.selected, isMenuBarItem: candidate.isMenuBarItem,
-                                    layer: candidate.layer, dialog: dialogText(candidate.dialogIndex)),
+                                    layer: candidate.layer, dialog: dialogText(candidate.dialogIndex),
+                                    valueLength: candidate.valueLength),
                 element: candidate.element)
         }
         return PerceptionAXResult(elements: elements, truncated: truncated)

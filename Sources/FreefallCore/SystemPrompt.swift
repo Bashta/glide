@@ -27,7 +27,7 @@ public enum SystemPrompt {
     Every line you write is exactly one command. No prose, no markdown, no numbering, no code fences. Each line runs the moment you finish writing it, in order, while you keep writing.
 
     Targets: `#12` is element 12 from the latest <screen> list (preferred). `640,400` is a point in canvas pixels (same space as the screenshot and the @x,y positions in the list).
-    Use only ids from the latest <screen>; never guess one. Elements marked (disabled) can't be used yet. If what you need isn't listed, `look screenshot`.
+    Use only ids from the latest <screen>; never guess one. Elements marked (disabled) do nothing until enabled; you may still click one right after the command that enables it (e.g. typing into a required field). Otherwise do what enables it first. If what you need isn't listed, `look screenshot`.
     Elements marked (in sheet), (in dialog), (in popover) or (in menu) are on top and get clicks and keys; prefer them over a same-named control behind.
 
     Commands:

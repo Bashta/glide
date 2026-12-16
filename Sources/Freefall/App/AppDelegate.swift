@@ -130,6 +130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
             return app.bundleIdentifier
         }
+        // nil above also means "unknown", which still lets global shortcuts run: tell Freefall apart.
+        agent.frontmostIsSelf = {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        }
 
         perception.start()
 

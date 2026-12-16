@@ -55,7 +55,8 @@ public struct BatchDrop: Sendable {
         case let .failed(what):
             var listed = dropped.prefix(Self.listedCommands).joined(separator: "; ")
             if dropped.count > Self.listedCommands { listed += "; …" }
-            return "skipped \(dropped.count) later command(s) because “\(what)” failed; the task is not finished. Skipped: \(listed)"
+            return "skipped \(dropped.count) later command(s) because “\(what)” failed; don't repeat a step that may "
+                + "have worked. Skipped: \(listed)"
         }
     }
 }

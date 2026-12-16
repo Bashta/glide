@@ -92,6 +92,20 @@ public struct SettleTracker: Sendable {
         return .wait(min(wait, plan.cap - elapsed))
     }
 
+    /// Whether the accessibility tree (what `ScreenFingerprint` hashes) can show the batch's effect. A batch
+    /// ending in a click or drag at a point (a canvas, a map, an image editor), or one that acted on a sparse
+    /// screen (where the screenshot carries what matters), changes pixels the tree doesn't describe: looking
+    /// again for a change there would only run to the cap.
+    public static func treeCanShowEffect(of batch: [Action], actedOnSparseScreen: Bool) -> Bool {
+        guard !actedOnSparseScreen else { return false }
+        switch batch.last(where: \.touchesUI) {
+        case .click(.point, _, _, _)?, .drag?:
+            return false
+        default:
+            return true
+        }
+    }
+
     /// Whether a batch is worth looking again for: some command in it normally shows on screen. Moving
     /// the pointer and copying (`cmd+c`) usually don't, and waiting for them would only delay the next turn.
     public static func expectsVisibleChange(_ batch: [Action]) -> Bool {

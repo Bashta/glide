@@ -24,10 +24,14 @@ public struct UIElementInfo: Sendable, Equatable {
     /// The text of the sheet, dialog or popover the element is in (title and message, at most
     /// `ElementLayers.dialogTextLimit` characters), for judging what its buttons confirm.
     public var dialog: String?
+    /// The full length of the value (UTF-16 units) when the perception layer knows it: `value` is capped,
+    /// so this is what shows an edit past the cap (see `ScreenFingerprint`). Not shown to the model.
+    public var valueLength: Int?
 
     public init(id: Int, role: String, subrole: String? = nil, label: String, value: String? = nil,
                 frame: CGRect, enabled: Bool = true, focused: Bool = false, selected: Bool = false,
-                isMenuBarItem: Bool = false, layer: ElementLayer? = nil, dialog: String? = nil) {
+                isMenuBarItem: Bool = false, layer: ElementLayer? = nil, dialog: String? = nil,
+                valueLength: Int? = nil) {
         self.id = id
         self.role = role
         self.subrole = subrole
@@ -40,6 +44,7 @@ public struct UIElementInfo: Sendable, Equatable {
         self.isMenuBarItem = isMenuBarItem
         self.layer = layer
         self.dialog = dialog
+        self.valueLength = valueLength
     }
 
     public var isSecure: Bool { role == "AXSecureTextField" || subrole == "AXSecureTextField" }
@@ -308,6 +313,7 @@ public enum ScreenFingerprint {
             hasher.combine(element.role)
             hasher.combine(element.label)
             hasher.combine(element.value)
+            hasher.combine(element.valueLength)
             hasher.combine(element.focused)
             hasher.combine(element.selected)
             hasher.combine(element.enabled)

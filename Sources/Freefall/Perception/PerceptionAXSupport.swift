@@ -24,6 +24,9 @@ struct PerceptionAXNode {
     var isPartial = false
     /// `AXNumberOfCharacters`, read by the light batch only (nil when unsupported).
     var characterCount: Int?
+    /// The full length of a text value (UTF-16 units) before `value` was capped, so an edit past the cap
+    /// (output appended to a terminal, typing at the end of a long document) still changes the screen.
+    var valueLength: Int?
 
     /// The frame, if it has a clickable area.
     var usableFrame: CGRect? {
@@ -218,7 +221,8 @@ enum PerceptionAX {
             selected: bool(slot(.selected)) ?? false,
             children: light ? [] : elements(slot(.children)),
             isPartial: light,
-            characterCount: light ? int(slot(.value)) : nil
+            characterCount: light ? int(slot(.value)) : nil,
+            valueLength: secure ? nil : (light ? int(slot(.value)) : stringLength(slot(.value)))
         )
         return (node, .success)
     }
@@ -272,6 +276,12 @@ enum PerceptionAX {
     }
 
     // MARK: - Decoding
+
+    /// The length of a CFString in UTF-16 units; nil for anything else.
+    static func stringLength(_ value: CFTypeRef?) -> Int? {
+        guard let value, CFGetTypeID(value) == stringTypeID else { return nil }
+        return CFStringGetLength(unsafeBitCast(value, to: CFString.self))
+    }
 
     /// A CFString as a Swift string, capped at `limit` UTF-16 units (on a character boundary).
     static func string(_ value: CFTypeRef?, limit: Int = 400) -> String? {

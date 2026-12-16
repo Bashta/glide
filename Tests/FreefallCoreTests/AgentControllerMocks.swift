@@ -63,12 +63,21 @@ final class MockPerception: Perceiving {
     var disabled: Set<Int> = []
     var accessibilityAvailable = true
     var screenRecordingAvailable = true
+    /// The front app every observation reports.
+    var appName = "TestApp"
+    var pid: Int32 = 0
     /// When set, every observation has this window title (so a screen can look unchanged).
     var fixedWindowTitle: String?
     /// When set, the window title of the nth observation (1-based), e.g. to change the screen on a later look.
     var windowTitleForCall: ((Int) -> String)?
     /// `includeScreenshot` of every call.
     private(set) var calls: [Bool] = []
+    /// When true, `observe(screenshotIf:)` is one pass that decides on the screenshot after reading, as the
+    /// real perception layer does (its call is recorded as whether it took one). Otherwise the protocol's
+    /// default (a second observation with a screenshot) runs.
+    var singlePassScreenshotIf = false
+    /// Calls whose task had been cancelled by the time they returned.
+    private(set) var cancelledCalls = 0
     /// When true, the next observe() suspends until `release()`.
     var holdNext = false
     private var held: CheckedContinuation<Void, Never>?
@@ -82,6 +91,7 @@ final class MockPerception: Perceiving {
             holdNext = false
             await withCheckedContinuation { held = $0 }
         }
+        if Task.isCancelled { cancelledCalls += 1 }
         let menu = (0..<menuItems).map {
             UIElementInfo(id: 100 + $0, role: "AXMenuBarItem", label: "Menu\($0)", frame: CGRect(x: 10 * $0, y: 0, width: 10, height: 10), isMenuBarItem: true)
         }
@@ -89,11 +99,25 @@ final class MockPerception: Perceiving {
             UIElementInfo(id: $0 + 1, role: "AXButton", label: labels[$0 + 1] ?? "Button \($0 + 1)",
                           frame: CGRect(x: 20, y: 30 * $0, width: 40, height: 20), enabled: !disabled.contains($0 + 1))
         }
-        return ScreenObservation(appName: "TestApp", windowTitle: windowTitleForCall?(n) ?? fixedWindowTitle ?? "Window \(n)", canvas: .unknown,
+        return ScreenObservation(appName: appName, pid: pid, windowTitle: windowTitleForCall?(n) ?? fixedWindowTitle ?? "Window \(n)", canvas: .unknown,
                                  elements: menu + rest,
                                  screenshotJPEG: includeScreenshot && screenRecordingAvailable ? Data([0xFF, 0xD8, 0xFF]) : nil,
                                  accessibilityAvailable: accessibilityAvailable,
                                  screenRecordingAvailable: screenRecordingAvailable)
+    }
+
+    func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool) async -> ScreenObservation {
+        guard singlePassScreenshotIf else {
+            let first = await observe(includeScreenshot: false)
+            guard first.screenRecordingAvailable, needsScreenshot(first) else { return first }
+            return await observe(includeScreenshot: true)
+        }
+        var observation = await observe(includeScreenshot: false)
+        if screenRecordingAvailable, needsScreenshot(observation) {
+            calls[calls.count - 1] = true
+            observation.screenshotJPEG = Data([0xFF, 0xD8, 0xFF])
+        }
+        return observation
     }
 
     func release() {
@@ -113,6 +137,8 @@ final class MockExecutor: ActionExecuting {
     private(set) var cancelCount = 0
     private var queue: [Action] = []
     var pendingFeedback: [String] = []
+    /// What the executor reports as the app its last `open` brought forward.
+    var openedAppPID: Int32?
     /// The next action that touches the UI fails with this message, and the rest of the batch is
     /// dropped as the real executor does (`BatchDrop`).
     var failNext: String?

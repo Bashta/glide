@@ -1,7 +1,7 @@
 import Foundation
 
 /// Decides whether a `done` written in the same turn as UI commands can be trusted: the screen must
-/// have changed after a click or Return, and an app the batch opened must be in front.
+/// have changed after a click or Return, and an app the batch opened (as its last UI command) must be in front.
 ///
 /// Only the accessibility tree is compared, so screens it can't describe well (too few elements, a cut
 /// short list, coordinate clicks on canvases) are never refused: a pixel-only change would look like
@@ -13,36 +13,47 @@ public enum DoneCheck {
 
     /// Whether `refusal` could refuse at all, so a done turn without a click, Return or app `open`
     /// finishes without another look at the screen.
-    public static func needsCheck(lastUIAction: Action?, openedApp: String?) -> Bool {
-        isCommitting(lastUIAction) || openedApp.map(isAppName) == true
+    /// - Parameter focused: The focused element of the screen the batch acted on (see `isCommitting`).
+    public static func needsCheck(lastUIAction: Action?, openedApp: String?, focused: UIElementInfo? = nil) -> Bool {
+        isCommitting(lastUIAction, focused: focused) || openedApp.map(isAppName) == true
     }
 
     /// Why the done should not be accepted yet, or nil when nothing speaks against it.
     /// - Parameters:
     ///   - before: The fingerprint of the screen the turn acted on (`ScreenFingerprint`).
     ///   - after: A fresh observation taken after the batch ran.
-    ///   - openedApp: The target of the batch's last `open`.
+    ///   - openedApp: The target of the batch's last `open`, when no UI command came after it (a later click
+    ///     or key may hand off to another app on purpose).
+    ///   - openedPID: The pid of the app that `open` brought forward, when the executor knows it. The front
+    ///     app matching it settles the app check whatever its (localized) name; otherwise the name is compared.
+    ///   - focused: The focused element of the screen the batch acted on (see `isCommitting`).
     ///   - sparseThreshold: Screens with fewer elements than this (menu bar excluded) are never called unchanged.
     public static func refusal(lastUIAction: Action?, before: Int?, after: ScreenObservation, openedApp: String?,
-                               sparseThreshold: Int) -> String? {
+                               openedPID: Int32? = nil, focused: UIElementInfo? = nil, sparseThreshold: Int) -> String? {
         if let openedApp, isAppName(openedApp), !after.appName.isEmpty,
+           !(openedPID.map { $0 != 0 && $0 == after.pid } ?? false),
            !sameApp(openedApp, front: after.appName, bundleID: after.bundleID) {
             return "“\(openedApp)” is not in front (\(after.appName) is)"
         }
-        guard let action = lastUIAction, isCommitting(action), let before, !after.truncated,
+        guard let action = lastUIAction, isCommitting(action, focused: focused), let before, !after.truncated,
               after.elements.filter({ !$0.isMenuBarItem }).count >= sparseThreshold,
               let fingerprint = ScreenFingerprint.of(after), fingerprint == before else { return nil }
         return "the screen didn't change after “\(action.shortDescription)”"
     }
 
     /// A click on a listed element, or a key press that includes Return or Enter: the commands that
-    /// usually commit something visible.
-    static func isCommitting(_ action: Action?) -> Bool {
+    /// usually commit something visible. With focus in a text area (`focused`), a plain (or ⇧) Return types
+    /// a newline rather than pressing a button, so it doesn't count; ⌘Return still does.
+    static func isCommitting(_ action: Action?, focused: UIElementInfo? = nil) -> Bool {
         switch action {
         case let .click(.element, _, _, _)?:
             return true
         case let .key(combos)?:
-            return combos.contains { ["return", "enter", "keypadenter"].contains($0.key) }
+            let inTextArea = focused?.role == "AXTextArea"
+            return combos.contains { combo in
+                ["return", "enter", "keypadenter"].contains(combo.key)
+                    && !(inTextArea && combo.modifiers.allSatisfy { $0 == .shift })
+            }
         default:
             return false
         }

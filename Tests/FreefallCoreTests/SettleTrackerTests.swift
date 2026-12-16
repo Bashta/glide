@@ -78,6 +78,16 @@ final class SettleTrackerTests: XCTestCase {
         XCTAssertEqual(tracker.record(fingerprint: 1, at: ms(1200)), .finish(.unchanged))
     }
 
+    func testTheTreeCantShowPixelOnlyEffects() {
+        let click = Action.click(.element(3), button: .left, count: 1, modifiers: [])
+        let pointClick = Action.click(.point(CGPoint(x: 400, y: 300)), button: .left, count: 1, modifiers: [])
+        XCTAssertTrue(SettleTracker.treeCanShowEffect(of: [click], actedOnSparseScreen: false))
+        XCTAssertTrue(SettleTracker.treeCanShowEffect(of: [pointClick, .key([KeyCombo(key: "return")])], actedOnSparseScreen: false))
+        XCTAssertFalse(SettleTracker.treeCanShowEffect(of: [click, pointClick], actedOnSparseScreen: false), "a canvas click")
+        XCTAssertFalse(SettleTracker.treeCanShowEffect(of: [.drag(from: .element(1), to: .element(2))], actedOnSparseScreen: false))
+        XCTAssertFalse(SettleTracker.treeCanShowEffect(of: [click], actedOnSparseScreen: true), "pixels matter on a sparse screen")
+    }
+
     func testWhichBatchesAreWorthLookingAgainFor() {
         let click = Action.click(.element(3), button: .left, count: 1, modifiers: [])
         let copy = Action.key([KeyCombo(modifiers: [.command], key: "c")])

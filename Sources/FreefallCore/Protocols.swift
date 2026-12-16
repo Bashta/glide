@@ -160,6 +160,13 @@ public protocol ActionExecuting: AnyObject {
     func cancelAll()
     /// Results and errors since the last call, for the next `<screen>`'s feedback section.
     func takeFeedback() -> [String]
+    /// The pid of the app the batch's last `open` brought (or was bringing) to the front, until
+    /// `takeFeedback` or `cancelAll`; nil when no `open` ran or it opened nothing with a pid.
+    var openedAppPID: Int32? { get }
+}
+
+extension ActionExecuting {
+    public var openedAppPID: Int32? { nil }
 }
 
 @MainActor

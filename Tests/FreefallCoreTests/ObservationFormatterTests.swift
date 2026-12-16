@@ -179,4 +179,19 @@ final class ObservationFormatterTests: XCTestCase {
         let after = ScreenObservation(appName: "App", canvas: canvas, elements: layered)
         XCTAssertNotEqual(ScreenFingerprint.of(before), ScreenFingerprint.of(after))
     }
+
+    func testFingerprintNoticesAnEditPastTheValueCap() {
+        // The value shown is capped at its start; output appended to a long terminal or document only
+        // changes the full length.
+        func screen(length: Int) -> ScreenObservation {
+            var elements = (1...3).map { element($0, "AXButton", label: "B\($0)", frame: CGRect(x: 10, y: 30 * $0, width: 40, height: 20)) }
+            var area = element(4, "AXTextArea", label: "", frame: CGRect(x: 10, y: 200, width: 400, height: 300))
+            area.value = String(repeating: "a", count: 200)
+            area.valueLength = length
+            elements.append(area)
+            return ScreenObservation(appName: "Terminal", canvas: canvas, elements: elements)
+        }
+        XCTAssertNotEqual(ScreenFingerprint.of(screen(length: 900)), ScreenFingerprint.of(screen(length: 960)))
+        XCTAssertEqual(ScreenFingerprint.of(screen(length: 900)), ScreenFingerprint.of(screen(length: 900)))
+    }
 }

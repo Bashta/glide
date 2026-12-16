@@ -170,6 +170,18 @@ final class RiskGateTests: XCTestCase {
         XCTAssertEqual(RiskGate.question(for: click(.element(1)), screen: s, openedApp: nil), q(click(.element(1))).text)
     }
 
+    func testAShortcutHintInALabelIsNotAWordToRepeat() {
+        // Gmail's Send button: "Send (⌘Enter)", with bidi marks around the hint.
+        let s = screen(app: "Google Chrome", bundleID: "com.google.Chrome", [element(22, "Send \u{202A}(⌘Enter)\u{202C}")])
+        let question = RiskGate.riskQuestion(for: click(.element(22)), screen: s, openedApp: nil)!
+        XCTAssertTrue(question.text.contains("(⌘Enter)"), "the question still shows the whole label")
+        XCTAssertEqual(question.waiverWords, ["send"])
+        XCTAssertTrue(RiskGate.covers("Send the email to Bob?", question))
+        XCTAssertEqual(RiskGate.waiverWords("Delete [3] items"), ["delete", "items"])
+        XCTAssertEqual(RiskGate.waiverWords("Send ⌘↩"), ["send"])
+        XCTAssertEqual(RiskGate.waiverWords("(Send)"), ["send"], "nothing left: the whole label counts")
+    }
+
     // MARK: Dialog-scoped warnings
 
     private func inDialog(_ id: Int, _ label: String, _ dialog: String, role: String = "AXButton") -> UIElementInfo {

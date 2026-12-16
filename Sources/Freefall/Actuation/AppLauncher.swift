@@ -88,6 +88,8 @@ final class AppLauncher {
         /// The app that should be in front now but wasn't yet when `open` stopped waiting (a
         /// slow cold launch); nil when it is in front. Keys sent now would go to another app.
         var notFrontmost: (pid: pid_t, name: String)?
+        /// The app that opened (whether or not it is in front yet).
+        var pid: pid_t?
     }
 
     /// The frontmost browser, when it has a window a web page can load in.
@@ -189,9 +191,9 @@ final class AppLauncher {
         let isFrontmost = try await waitUntilFrontmost(pid: pid)
         let verb = wasRunning ? "switched to" : "opened"
         guard isFrontmost else {
-            return OpenResult(message: "\(verb) \(name), but it is not in front yet", notFrontmost: (pid, name))
+            return OpenResult(message: "\(verb) \(name), but it is not in front yet", notFrontmost: (pid, name), pid: pid)
         }
-        return OpenResult(message: "\(verb) \(name)", notFrontmost: nil)
+        return OpenResult(message: "\(verb) \(name)", notFrontmost: nil, pid: pid)
     }
 
     /// Opens a web page in a new tab of `browser` (rather than the default browser), for when the
@@ -224,9 +226,9 @@ final class AppLauncher {
         let message = "opened \(shortDisplay)" + (appName.map { " in \($0)" } ?? "")
         guard try await waitUntilFrontmost(pid: pid) else {
             return OpenResult(message: message + ", but it is not in front yet",
-                              notFrontmost: (pid, appName ?? "the app that opened it"))
+                              notFrontmost: (pid, appName ?? "the app that opened it"), pid: pid)
         }
-        return OpenResult(message: message, notFrontmost: nil)
+        return OpenResult(message: message, notFrontmost: nil, pid: pid)
     }
 
     private func openApplication(at url: URL, name: String) async throws -> pid_t {
