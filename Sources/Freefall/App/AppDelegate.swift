@@ -123,6 +123,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             makeOpenCode: { [weak self] in OpenCodeSession(configProvider: { [weak self] in self?.httpSessionConfig() }) })
         agent = AgentController(session: session, perception: perception, executor: executor, ui: uiFanout,
                                 settings: { settings.agentSettings })
+        // Instant shortcuts go to the app in front. When that is Freefall itself (after Settings), the
+        // keys would land here: nil sends the request to the model, which hands activation back first.
+        agent.frontmostBundleID = {
+            guard let app = NSWorkspace.shared.frontmostApplication,
+                  app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+            return app.bundleIdentifier
+        }
 
         perception.start()
 

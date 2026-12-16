@@ -136,6 +136,10 @@ extension Perceiving {
 }
 
 /// Runs actions in order, one at a time.
+///
+/// When a command that touches the UI fails, or the user declines a confirmation, the executor drops
+/// the rest of the queue and every action enqueued after it until `takeFeedback` or `cancelAll`, and
+/// reports what it skipped in the feedback (see `BatchDrop`). It still calls `executorDidFail`.
 @MainActor
 public protocol ActionExecuting: AnyObject {
     var delegate: ActionExecutorDelegate? { get set }

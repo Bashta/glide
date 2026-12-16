@@ -59,6 +59,8 @@ final class MockPerception: Perceiving {
     var menuItems = 0
     /// Labels by element id (default "Button N").
     var labels: [Int: String] = [:]
+    /// Ids of elements shown as disabled.
+    var disabled: Set<Int> = []
     var accessibilityAvailable = true
     var screenRecordingAvailable = true
     /// When set, every observation has this window title (so a screen can look unchanged).
@@ -83,7 +85,7 @@ final class MockPerception: Perceiving {
         }
         let rest = (0..<elementCount).map {
             UIElementInfo(id: $0 + 1, role: "AXButton", label: labels[$0 + 1] ?? "Button \($0 + 1)",
-                          frame: CGRect(x: 20, y: 30 * $0, width: 40, height: 20))
+                          frame: CGRect(x: 20, y: 30 * $0, width: 40, height: 20), enabled: !disabled.contains($0 + 1))
         }
         return ScreenObservation(appName: "TestApp", windowTitle: fixedWindowTitle ?? "Window \(n)", canvas: .unknown,
                                  elements: menu + rest,
@@ -109,11 +111,17 @@ final class MockExecutor: ActionExecuting {
     private(set) var cancelCount = 0
     private var queue: [Action] = []
     var pendingFeedback: [String] = []
-    /// The next action that touches the UI fails with this message.
+    /// The next action that touches the UI fails with this message, and the rest of the batch is
+    /// dropped as the real executor does (`BatchDrop`).
     var failNext: String?
+    private var batchDrop = BatchDrop()
 
     func enqueue(_ action: Action) {
         enqueued.append(action)
+        if batchDrop.isDropping {
+            batchDrop.drop(action)
+            return
+        }
         queue.append(action)
     }
 
@@ -135,6 +143,8 @@ final class MockExecutor: ActionExecuting {
                 if action.touchesUI, let message = failNext {
                     failNext = nil
                     pendingFeedback.append(message)
+                    batchDrop.start(.failed(action.shortDescription), dropping: queue)
+                    queue.removeAll()
                     delegate?.executorDidFail(action, error: message)
                     continue
                 }
@@ -146,9 +156,11 @@ final class MockExecutor: ActionExecuting {
     func cancelAll() {
         cancelCount += 1
         queue.removeAll()
+        batchDrop = BatchDrop()
     }
 
     func takeFeedback() -> [String] {
+        if let note = batchDrop.takeNote() { pendingFeedback.append(note) }
         defer { pendingFeedback.removeAll() }
         return pendingFeedback
     }

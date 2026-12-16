@@ -12,15 +12,17 @@ import os
 /// - While `isPaused`, the worker waits before starting the next action.
 ///
 /// Failures (unresolvable elements, unknown keys, failed `open`) are reported to the delegate and
-/// as feedback, and the queue keeps going. A declined confirmation (explicit `confirm`, typing into
-/// a password field, a guarded shortcut such as ⌘Q, or opening a file or non-web URL) drops the
-/// rest of the queue, and later actions are dropped too until the agent loop has read the feedback
-/// (`takeFeedback`) or called `cancelAll`, so commands the model is still streaming can't run past
-/// the user's "no".
+/// as feedback. A failure of a command that touches the UI, or a declined confirmation (explicit
+/// `confirm`, typing into a password field, a guarded shortcut such as ⌘Q, or opening a file or
+/// non-web URL), drops the rest of the queue, and later actions are dropped too until the agent loop
+/// has read the feedback (`takeFeedback`) or called `cancelAll` (see `BatchDrop`): the rest of the
+/// batch was planned on that command, and commands the model is still streaming can't run past the
+/// user's "no".
 ///
-/// Approvals are scoped: an approved `confirm` covers password checks in the next action only; a
-/// password approval covers that field only; guarded shortcuts and risky `open`s always ask with
-/// their own executor-written prompt, unless that same prompt was the last one approved.
+/// Approvals are scoped: an approved `confirm` covers password checks in the next action only, and
+/// only when it mentions a password (`PasswordCheck`); a password approval covers that field only;
+/// guarded shortcuts and risky `open`s always ask with their own executor-written prompt, unless that
+/// same prompt was the last one approved.
 ///
 /// Freefall's own windows are invisible to perception, so input acts as if they weren't there:
 /// the command panel gives up keyboard focus before keys are posted, and its windows let mouse
@@ -50,14 +52,16 @@ final class ActionExecutor: ActionExecuting {
     private var feedback: [String] = []
     /// When an explicit `confirm` was approved; the next action that touches the UI takes it.
     private var confirmApprovedAt: TimeInterval?
+    /// The approved `confirm` mentioned a password, so it may cover the next action's password checks.
+    private var confirmCoversPassword = false
     /// The `confirm` right before the action being performed covers its password checks.
     private var actionIsConfirmed = false
     /// Password fields the user approved typing into, each approval for that field only.
     private var approvedPasswordFields: [(element: AXUIElement, uptime: TimeInterval)] = []
     /// The last approved guarded-shortcut or `open` prompt, cleared by any other approval.
     private var lastExactApproval: (prompt: String, uptime: TimeInterval)?
-    private var isDroppingAfterDecline = false
-    private var droppedAfterDeclineCount = 0
+    /// Drops the rest of the batch after a failure or a "no", until `takeFeedback` or `cancelAll`.
+    private var batchDrop = BatchDrop()
 
     private static let logger = Logger(subsystem: "app.freefall", category: "executor")
     /// How long an approval stays usable (a `confirm` for the next action, a password approval for
@@ -95,9 +99,9 @@ final class ActionExecutor: ActionExecuting {
 
     func enqueue(_ action: Action) {
         guard !action.isControl else { return }
-        if isDroppingAfterDecline {
-            droppedAfterDeclineCount += 1
-            Self.logger.info("Dropped \(action.actuationKind, privacy: .public) after a declined confirmation")
+        if batchDrop.isDropping {
+            batchDrop.drop(action)
+            Self.logger.info("Dropped \(action.actuationKind, privacy: .public) after a failed or declined command")
             return
         }
         queue.append(action)
@@ -125,9 +129,9 @@ final class ActionExecutor: ActionExecuting {
         queue.removeAll()
         worker?.cancel()
         worker = nil
-        isDroppingAfterDecline = false
-        droppedAfterDeclineCount = 0
+        batchDrop = BatchDrop()
         confirmApprovedAt = nil
+        confirmCoversPassword = false
         actionIsConfirmed = false
         approvedPasswordFields.removeAll()
         lastExactApproval = nil
@@ -137,12 +141,8 @@ final class ActionExecutor: ActionExecuting {
 
     func takeFeedback() -> [String] {
         var items = feedback
-        if droppedAfterDeclineCount > 0 {
-            items.append("skipped \(droppedAfterDeclineCount) later command(s) after the user declined")
-        }
+        if let note = batchDrop.takeNote() { items.append(note) }
         feedback.removeAll()
-        droppedAfterDeclineCount = 0
-        isDroppingAfterDecline = false
         return items
     }
 
@@ -217,11 +217,13 @@ final class ActionExecutor: ActionExecuting {
     private func perform(_ action: Action, generation gen: Int) async {
         let started = ContinuousClock.now
         if action.touchesUI {
-            // An approved `confirm` covers the next action that does something, and only that one.
-            actionIsConfirmed = confirmApprovedAt.map {
+            // An approved `confirm` that mentioned a password covers the next action that does
+            // something, and only that one.
+            actionIsConfirmed = confirmCoversPassword && (confirmApprovedAt.map {
                 ProcessInfo.processInfo.systemUptime - $0 < Self.approvalWindow
-            } ?? false
+            } ?? false)
             confirmApprovedAt = nil
+            confirmCoversPassword = false
         }
         let outcome: String
         do {
@@ -231,6 +233,10 @@ final class ActionExecutor: ActionExecuting {
             outcome = "failed"
             if gen == generation {
                 addFeedback(message)
+                if BatchDrop.failureDropsRest(action) {
+                    batchDrop.start(.failed(action.shortDescription), dropping: queue)
+                    queue.removeAll()
+                }
                 delegate?.executorDidFail(action, error: message)
                 // The message can carry an `open` target (a URL or search text): keep it out of the
                 // persisted log.
@@ -240,8 +246,8 @@ final class ActionExecutor: ActionExecuting {
             outcome = "declined"
             if gen == generation {
                 addFeedback("User declined: \(message)")
+                batchDrop.start(.declined, dropping: queue)
                 queue.removeAll()
-                isDroppingAfterDecline = true
             }
         } catch {
             outcome = "cancelled"
@@ -366,6 +372,7 @@ final class ActionExecutor: ActionExecuting {
             announce(action, action.shortDescription)
             try await askUser(message, generation: gen)
             confirmApprovedAt = ProcessInfo.processInfo.systemUptime
+            confirmCoversPassword = PasswordCheck.confirmCovers(message)
             lastExactApproval = nil
 
         case .look, .done:

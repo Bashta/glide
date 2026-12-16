@@ -20,10 +20,53 @@ final class InstantCommandsTests: XCTestCase {
     }
 
     func testShortcutsAndScrolling() {
-        XCTAssertEqual(InstantCommands.actions(for: "New tab"), [.key([KeyCombo(modifiers: [.command], key: "t")])])
+        XCTAssertNil(InstantCommands.actions(for: "New tab"), "unknown app: ⌘T may not mean a tab")
+        XCTAssertEqual(InstantCommands.actions(for: "New tab", frontmostBundleID: "com.apple.Safari"),
+                       [.key([KeyCombo(modifiers: [.command], key: "t")])])
         XCTAssertEqual(InstantCommands.actions(for: "undo please"), [.key([KeyCombo(modifiers: [.command], key: "z")])])
         XCTAssertEqual(InstantCommands.actions(for: "scroll down"), [.scroll(nil, dx: 0, dy: 5)])
         XCTAssertEqual(InstantCommands.actions(for: "Scroll up a lot!"), [.scroll(nil, dx: 0, dy: -15)])
+    }
+
+    func testShortcutsDependOnTheFrontmostApp() {
+        let cmd = { (key: String) -> [Action] in [.key([KeyCombo(modifiers: [.command], key: key)])] }
+        let cases: [(String, String?, [Action]?)] = [
+            ("refresh", "com.apple.mail", nil), // ⌘R is Reply in Mail
+            ("refresh", "com.apple.dt.Xcode", nil), // and Run in Xcode
+            ("refresh", nil, nil),
+            ("refresh", "com.apple.Safari", cmd("r")),
+            ("reload the page", "com.google.Chrome", cmd("r")),
+            ("new tab", "com.apple.finder", cmd("t")),
+            ("new tab", "com.apple.TextEdit", nil), // ⌘T is the Fonts panel
+            ("new tab", "com.apple.mail", nil), // and never `open "tab"`
+            ("close tab", "com.apple.Preview", nil), // ⌘W would close the window
+            ("close tab", "com.googlecode.iterm2", cmd("w")),
+            ("undo", nil, cmd("z")),
+            ("copy", "com.apple.mail", cmd("c")),
+            ("find", "com.apple.mail", cmd("f")),
+            ("go back", "com.apple.Safari", cmd("[")),
+            ("go back", "com.apple.dt.Xcode", nil), // ⌘[ outdents
+            ("go forward", "org.mozilla.firefox", cmd("]")),
+            ("go back to the inbox", "com.apple.Safari", nil),
+        ]
+        for (text, bundle, expected) in cases {
+            XCTAssertEqual(InstantCommands.actions(for: text, frontmostBundleID: bundle), expected, "\(text) in \(bundle ?? "nil")")
+        }
+        XCTAssertTrue(KnownApps.tabbedBundleIDs.isSuperset(of: KnownApps.browserBundleIDs))
+    }
+
+    func testPageScrollsAndAgain() {
+        XCTAssertEqual(InstantCommands.actions(for: "page down"), [.scroll(nil, dx: 0, dy: 25)])
+        XCTAssertEqual(InstantCommands.actions(for: "Page up."), [.scroll(nil, dx: 0, dy: -25)])
+        XCTAssertEqual(InstantCommands.actions(for: "scroll down a page"), [.scroll(nil, dx: 0, dy: 25)])
+        let now = Date()
+        let recent = (at: now.addingTimeInterval(-5), dy: -15)
+        XCTAssertEqual(InstantCommands.actions(for: "again", lastScroll: recent, now: now), [.scroll(nil, dx: 0, dy: -15)])
+        XCTAssertEqual(InstantCommands.actions(for: "more", lastScroll: recent, now: now), [.scroll(nil, dx: 0, dy: -15)])
+        XCTAssertEqual(InstantCommands.actions(for: "a little more", lastScroll: recent, now: now), [.scroll(nil, dx: 0, dy: -7)])
+        XCTAssertNil(InstantCommands.actions(for: "again", lastScroll: (now.addingTimeInterval(-20), 5), now: now), "too long ago")
+        XCTAssertNil(InstantCommands.actions(for: "again"), "no scroll to repeat")
+        XCTAssertEqual(InstantCommands.actions(for: "scroll down more"), [.scroll(nil, dx: 0, dy: 5)])
     }
 
     func testAppNotesInTheScreenBlock() {

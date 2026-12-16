@@ -54,6 +54,16 @@ public final class AgentController: ActionExecutorDelegate {
     private var taskAwaitsCLI = false
     /// The screen the live turn's commands refer to (for the risk gate; no screenshot kept).
     private var screenForGate: ScreenObservation?
+    /// The first command of the live turn that failed or was refused before it ran, and why. The rest of
+    /// the batch is dropped (by the executor, see `BatchDrop`, or here for refused lines), and a `done`
+    /// in that turn doesn't count. Reset when the next message goes out.
+    private var batchFailure: (command: String, error: String)?
+    /// Turns in a row that had a failure; the task stops at `maxFailedTurns`.
+    private var consecutiveFailedTurns = 0
+    /// How often a `done` was refused in this task (see `DoneCheck`); a second refusal ends the task.
+    private var doneRefusals = 0
+    /// The last instant scroll, so "again" can repeat it.
+    private var lastInstantScroll: (at: Date, dy: Int)?
 
     // MARK: CLI turn bookkeeping
     //
@@ -94,6 +104,13 @@ public final class AgentController: ActionExecutorDelegate {
     static let hardConversationTokens = 150_000
     /// How long a steer waits for the interrupted turn's `result` before it is sent anyway.
     var steerResultTimeout: Duration = .milliseconds(1500)
+    /// How long a `done` check waits for the screen to show the last command's effect, and how often it looks.
+    var doneCheckTimeout: Duration = .milliseconds(1500)
+    var doneCheckInterval: Duration = .milliseconds(150)
+    static let maxFailedTurns = 3
+    /// The bundle id of the app that would get an instant command's keys: nil when unknown or when
+    /// Freefall itself is in front, so app-specific shortcuts go to the model. The app sets it.
+    public var frontmostBundleID: @MainActor () -> String? = { nil }
     /// Finds the CLI off the main thread, login shell included, so the session's next launch finds
     /// it in the cache (`ClaudeCLI.makeLaunchConfig` never asks a login shell on the main thread).
     /// Returns whether it was found. Tests replace it.
@@ -151,6 +168,7 @@ public final class AgentController: ActionExecutorDelegate {
         generation += 1
         executor.cancelAll()
         executor.isPaused = false
+        batchFailure = nil
         clearSteer()
         unsentTaskInstruction = nil
         taskAwaitsCLI = false
@@ -188,6 +206,7 @@ public final class AgentController: ActionExecutorDelegate {
         generation += 1
         executor.cancelAll()
         executor.isPaused = true
+        batchFailure = nil
         if turnInFlight {
             ignoredTurns += 1
             session.interrupt()
@@ -254,7 +273,11 @@ public final class AgentController: ActionExecutorDelegate {
 
     public func executorDidFail(_ action: Action, error: String) {
         instantRunFailed = true
-        // The model hears about it through `executor.takeFeedback()` in the next <screen>.
+        // The executor drops the rest of the batch; the model hears about it through
+        // `executor.takeFeedback()` in the next <screen>, and this turn's `done` doesn't count.
+        if BatchDrop.failureDropsRest(action), batchFailure == nil {
+            batchFailure = (action.shortDescription, error)
+        }
         let what = action.shortDescription
         ui.agentActivity("Couldn't \(what.prefix(1).lowercased() + what.dropFirst()): \(error)")
     }
@@ -296,6 +319,8 @@ public final class AgentController: ActionExecutorDelegate {
         phaseBeforeConfirm = nil
         executor.isPaused = false
         instantRunFailed = false
+        // Ends any dropping left from a task that ended on a failure, so these commands run.
+        _ = executor.takeFeedback()
         ui.agentTaskStarted(instruction)
         phase = .acting
         for action in actions {
@@ -304,24 +329,32 @@ public final class AgentController: ActionExecutorDelegate {
             }
             executor.enqueue(action)
         }
+        // "again" repeats a scroll, and nothing else.
+        let scrollLines: Int? = actions.allSatisfy({ if case .scroll = $0 { return true } else { return false } })
+            ? actions.last.flatMap { if case let .scroll(_, _, dy) = $0 { return dy } else { return nil } } : nil
         Task { [weak self, executor] in
             await executor.drain()
             guard let self, gen == self.generation else { return }
             if self.instantRunFailed {
                 agentLog.info("Instant command failed; asking the model")
-                self.startTask(instruction, allowInstant: false) // The failure reaches the model as feedback.
+                // The failure (and anything it made the executor skip) reaches the model as feedback.
+                self.startTask(instruction, allowInstant: false)
             } else {
                 _ = executor.takeFeedback()
+                self.lastInstantScroll = scrollLines.map { (Date(), $0) }
                 self.finishTask()
             }
         }
     }
 
     private func startTask(_ instruction: String, allowInstant: Bool = true) {
-        if allowInstant, settings().instantCommands, let actions = InstantCommands.actions(for: instruction) {
+        if allowInstant, settings().instantCommands,
+           let actions = InstantCommands.actions(for: instruction, frontmostBundleID: frontmostBundleID(),
+                                                 lastScroll: lastInstantScroll) {
             runInstant(actions, instruction: instruction)
             return
         }
+        lastInstantScroll = nil // "again" after a model task is not about the old scroll.
         generation += 1
         let gen = generation
         stepCount = 0
@@ -427,6 +460,9 @@ public final class AgentController: ActionExecutorDelegate {
         lastBatch = []
         pendingBatch = []
         repeatStreak = 0
+        batchFailure = nil
+        consecutiveFailedTurns = 0
+        doneRefusals = 0
     }
 
     /// Feedback about progress for the next message, and whether to stop: compares the new screen with the
@@ -595,6 +631,7 @@ public final class AgentController: ActionExecutorDelegate {
         }
         parser.reset()
         turn = TurnState(sentAt: ContinuousClock.now, perceptionMs: perceptionMs)
+        batchFailure = nil // `takeFeedback()` above also ended the executor's dropping.
         outstandingTurns += 1
         conversationTurns += 1
         lastActivity = Date()
@@ -643,8 +680,17 @@ public final class AgentController: ActionExecutorDelegate {
         var invalid: [String] = []
         /// Text of a CLI-generated (`<synthetic>`) message, usually an error notice.
         var syntheticText: String?
-        /// The latest command that touches the UI is a `confirm`, which covers the next risky one.
-        var confirmCoversNext = false
+        /// The text of a `confirm` that is the latest command touching the UI: it stands in for the risk
+        /// gate's question about the next command when it names the same step (`RiskGate.covers`).
+        var lastConfirm: String?
+        /// `done` or `look` ended the batch: later lines are not run (`look` means "show me first").
+        var closedBy: String?
+        var ignoredAfterEnd = 0
+        /// A line was refused before it ran (a missing id, an unterminated quote, an invalid line after
+        /// commands): later lines are not run, since they were planned on it.
+        var halted = false
+        /// Short descriptions of the lines not run because of `halted`.
+        var notRun: [String] = []
         /// The target of an `open` in this batch: later commands probably go to that app.
         var openedApp: String?
         /// The commands of this turn that touch the UI (for spotting a batch that repeats without effect).
@@ -689,45 +735,80 @@ public final class AgentController: ActionExecutorDelegate {
     private func process(_ results: [ParseResult]) {
         for result in results {
             guard acceptingStream else { return } // A callback may have stopped or steered us.
+            if let closedBy = turn.closedBy {
+                turn.ignoredAfterEnd += 1
+                agentLog.info("Ignored a line after \(closedBy, privacy: .public)")
+                continue
+            }
             switch result {
             case .action(.done):
                 turn.hadValidOutput = true
                 turn.sawDone = true
+                turn.closedBy = "done"
             case let .action(.look(screenshot)):
                 turn.hadValidOutput = true
                 turn.sawLook = true
                 turn.wantScreenshot = turn.wantScreenshot || screenshot
+                turn.closedBy = "look"
             case let .action(action):
-                enqueue(action)
+                if turn.halted {
+                    turn.notRun.append(action.shortDescription)
+                } else if batchFailure == nil, let problem = ElementTargetCheck.problem(for: action, in: screenForGate) {
+                    turn.hadValidOutput = true // A command, just not one that can run: no format reminder.
+                    turn.invalid.append("could not run '\(action.shortDescription)': \(problem)")
+                    halt(command: action.shortDescription, error: problem)
+                } else {
+                    enqueue(action)
+                }
             case let .prose(text):
-                enqueue(.say(text))
+                if turn.halted {
+                    turn.notRun.append(text.truncatedForDisplay(40))
+                } else {
+                    enqueue(.say(text))
+                }
             case let .invalid(line, reason):
                 turn.invalid.append("could not run '\(line)': \(reason)")
+                // Later lines may depend on this one: a half-typed message must not be sent by the next
+                // `key enter`, and a step missing from the middle of a batch leaves the rest aimed wrong.
+                if !turn.halted, turn.sawUIAction || reason == ActionParser.unterminatedQuoteReason {
+                    halt(command: line.truncatedForDisplay(40), error: reason)
+                }
             }
         }
     }
 
+    /// Stops running the rest of the turn's lines and refuses its `done`.
+    private func halt(command: String, error: String) {
+        turn.halted = true
+        if batchFailure == nil { batchFailure = (command, error) }
+    }
+
     private func enqueue(_ action: Action) {
         turn.hadValidOutput = true
+        if batchFailure != nil {
+            // A command failed: the executor drops this one and reports it with the rest of the batch.
+            executor.enqueue(action)
+            return
+        }
         if action.touchesUI {
             turn.sawUIAction = true
             turn.uiActions.append(action)
         }
         if turn.firstActionMs == nil { turn.firstActionMs = Self.elapsedMilliseconds(since: turn.sentAt) }
         // The prompt asks for `confirm` right before anything outward-facing or destructive; when the
-        // model left it out, ask the user anyway.
-        if !turn.confirmCoversNext,
-           let question = RiskGate.question(for: action, screen: screenForGate, openedApp: turn.openedApp) {
-            executor.enqueue(.confirm(question))
+        // model left it out, or its confirm names something else, ask the user anyway.
+        if let question = RiskGate.riskQuestion(for: action, screen: screenForGate, openedApp: turn.openedApp),
+           !(turn.lastConfirm.map { RiskGate.covers($0, question) } ?? false) {
+            executor.enqueue(.confirm(question.text))
         }
         switch action {
-        case .confirm:
-            turn.confirmCoversNext = true
+        case let .confirm(text):
+            turn.lastConfirm = text
         case let .open(target):
             turn.openedApp = target
-            turn.confirmCoversNext = false
+            turn.lastConfirm = nil
         default:
-            if action.touchesUI { turn.confirmCoversNext = false }
+            if action.touchesUI { turn.lastConfirm = nil }
         }
         executor.enqueue(action)
         setWorkingPhase(.acting)
@@ -785,12 +866,31 @@ public final class AgentController: ActionExecutorDelegate {
     /// Every command of the finished turn ran: decide whether to finish, pause or continue.
     private func turnDrained(_ finished: TurnState, generation gen: Int) {
         guard gen == generation else { return }
-        if finished.sawDone {
-            finishTask()
+        // Read live: a command can fail during the drain, after `finished` was copied.
+        let failure = batchFailure
+        if let failure {
+            consecutiveFailedTurns += 1
+            if consecutiveFailedTurns >= Self.maxFailedTurns {
+                ui.agentSaid("I stopped: commands kept failing. The last one, “\(failure.command)”, failed: \(failure.error)")
+                finishTask()
+                return
+            }
+        } else if finished.sawUIAction {
+            consecutiveFailedTurns = 0
+        }
+        if finished.sawDone, failure == nil {
+            if finished.sawUIAction,
+               DoneCheck.needsCheck(lastUIAction: finished.uiActions.last, openedApp: finished.openedApp) {
+                verifyDone(finished, generation: gen)
+            } else {
+                finishTask()
+            }
             return
         }
+        let problems = finished.invalid + Self.skippedLineNotes(finished, failure: failure)
         let onlyInvalid = !finished.invalid.isEmpty && !finished.hadValidOutput
-        guard finished.sawUIAction || finished.sawLook || (onlyInvalid && formatRetries < 1) else {
+        guard (failure != nil && !onlyInvalid) || finished.sawUIAction || finished.sawLook
+                || (onlyInvalid && formatRetries < 1) else {
             if onlyInvalid { ui.agentSaid("I couldn't turn Claude's reply into commands, so I stopped.") }
             // Only say/annotations/prose: the model answered.
             finishTask()
@@ -807,9 +907,9 @@ public final class AgentController: ActionExecutorDelegate {
         let outgoing: Outgoing
         if onlyInvalid {
             formatRetries += 1
-            outgoing = .formatReminder(problems: finished.invalid)
+            outgoing = .formatReminder(problems: problems)
         } else {
-            outgoing = .continuation(extraFeedback: finished.invalid)
+            outgoing = .continuation(extraFeedback: problems)
         }
         pendingBatch = finished.uiActions
         let settleMs = finished.sawUIAction ? max(0, current.settleDelayMs) : 0
@@ -820,6 +920,83 @@ public final class AgentController: ActionExecutorDelegate {
             }
             guard let self, gen == self.generation else { return }
             await self.observeAndSend(outgoing, wantScreenshot: finished.wantScreenshot, generation: gen)
+        }
+    }
+
+    /// Feedback about lines of the turn that were not run: after a refused line, and after `done` or `look`.
+    private static func skippedLineNotes(_ finished: TurnState, failure: (command: String, error: String)?) -> [String] {
+        var notes: [String] = []
+        if !finished.notRun.isEmpty {
+            notes.append("\(finished.notRun.count) later line(s) were not run because an earlier one could not run: "
+                         + finished.notRun.prefix(5).joined(separator: "; "))
+        }
+        if finished.ignoredAfterEnd > 0, let closedBy = finished.closedBy {
+            let advice = closedBy == "look" ? ": write commands after you see the new screen" : ""
+            notes.append("\(finished.ignoredAfterEnd) line(s) after \(closedBy) were not run\(advice)")
+        }
+        if finished.sawDone, let failure {
+            notes.append("your done was not accepted because “\(failure.command)” did not run; the task is not finished")
+        }
+        return notes
+    }
+
+    // MARK: Checking done
+
+    /// A `done` after a click, Return or app `open`: look until the screen shows the effect (or a short
+    /// timeout), then finish, or tell the model once why the done was not accepted.
+    private func verifyDone(_ finished: TurnState, generation gen: Int) {
+        let current = settings()
+        let before = lastScreenFingerprint
+        let settleMs = max(0, current.settleDelayMs)
+        Task { [weak self] in
+            if settleMs > 0 { try? await Task.sleep(for: .milliseconds(settleMs)) }
+            guard let self, gen == self.generation else { return }
+            guard let check = await self.pollForDone(lastUIAction: finished.uiActions.last, openedApp: finished.openedApp,
+                                                     before: before, sparseThreshold: current.sparseElementThreshold,
+                                                     generation: gen) else { return }
+            guard let refusal = check.refusal else {
+                self.finishTask()
+                return
+            }
+            guard self.doneRefusals == 0 else {
+                self.ui.agentSaid("I'm not certain the last step worked.")
+                self.finishTask()
+                return
+            }
+            self.doneRefusals += 1
+            self.stepCount += 1
+            self.pendingBatch = [] // The refusal already says nothing changed.
+            let feedback = ["You wrote done, but \(refusal). Look at the screen: if the task already took effect, reply "
+                            + "with done alone; otherwise try another way. Don't repeat a send or submit that may have worked."]
+            let outgoing = Outgoing.continuation(extraFeedback: feedback + finished.invalid
+                                                 + Self.skippedLineNotes(finished, failure: nil))
+            if Self.needsScreenshot(policy: current.screenshotPolicy, modelAsked: false, observation: check.observation,
+                                    sparseThreshold: current.sparseElementThreshold) {
+                // The check looked without a screenshot; this message should carry one.
+                await self.observeAndSend(outgoing, wantScreenshot: false, generation: gen)
+            } else {
+                self.send(outgoing, observation: check.observation, perceptionMs: check.milliseconds)
+            }
+        }
+    }
+
+    /// Observes until `DoneCheck` has no objection or `doneCheckTimeout` passed. nil when a stop or steer
+    /// abandoned the task meanwhile.
+    private func pollForDone(lastUIAction: Action?, openedApp: String?, before: Int?, sparseThreshold: Int,
+                             generation gen: Int) async -> (observation: ScreenObservation, refusal: String?, milliseconds: Int)? {
+        let clock = ContinuousClock()
+        let started = clock.now
+        while true {
+            let observation = await perception.observe(includeScreenshot: false)
+            guard gen == generation else { return nil }
+            let refusal = DoneCheck.refusal(lastUIAction: lastUIAction, before: before, after: observation,
+                                            openedApp: openedApp, sparseThreshold: sparseThreshold)
+            let elapsed = started.duration(to: clock.now)
+            if refusal == nil || elapsed >= doneCheckTimeout {
+                return (observation, refusal, Self.milliseconds(elapsed))
+            }
+            try? await Task.sleep(for: doneCheckInterval)
+            guard gen == generation else { return nil }
         }
     }
 
