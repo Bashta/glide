@@ -454,6 +454,256 @@ final class AgentControllerTests: XCTestCase {
         XCTAssertEqual(executor.performed.filter { $0 == click(9) }.count, 2)
     }
 
+    func testConfirmThatNamesSomethingElseDoesNotWaiveTheGate() async {
+        perception.labels = [14: "Delete account"]
+        await startTask("open settings")
+        session.reply("confirm \"Open settings?\"\nclick #14\n")
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(ui.questions, ["Open settings?", "Click “Delete account” in TestApp?"])
+    }
+
+    func testDecliningTheGateAfterAMismatchedConfirmKeepsTheClickFromRunning() async {
+        perception.labels = [14: "Delete account"]
+        ui.confirmAnswer = false
+        await startTask("open settings")
+        session.reply("confirm \"Open settings?\"\nclick #14\n")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(executor.enqueued, [.confirm("Open settings?"), .confirm("Click “Delete account” in TestApp?"), click(14)])
+        XCTAssertFalse(executor.performed.contains(click(14)))
+    }
+
+    func testAnOpenBetweenConfirmAndClickStillAsks() async {
+        perception.labels = [9: "Send"]
+        await startTask("email sam")
+        session.reply("confirm \"Send it?\"\nopen \"Mail\"\nclick #9\n")
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(ui.questions, ["Send it?", "Click “Send” in TestApp?"])
+    }
+
+    // MARK: Failing fast
+
+    func testAFailureDropsTheRestOfTheBatchAndItsDone() async {
+        executor.failNext = "#1 is covered by Dialog; look again"
+        await startTask()
+        session.reply("click #1\ntype \"x\"\nkey return\ndone")
+        await waitUntil("continuation") { session.sent.count == 2 }
+        XCTAssertTrue(executor.performed.isEmpty, "nothing after the failed click runs")
+        XCTAssertNotEqual(controller.phase, .idle, "the done of a failed turn doesn't count")
+        let message = session.sentTexts[1]
+        XCTAssertTrue(message.contains("#1 is covered by Dialog"), message)
+        XCTAssertTrue(message.contains("skipped 2 later command(s) because “Click #1” failed (Type “x”; Press return)"), message)
+        XCTAssertTrue(message.contains("your done was not accepted"), message)
+
+        session.reply("click #2\ndone")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(executor.performed, [click(2)], "the next turn runs normally")
+    }
+
+    func testCommandsStreamedAfterAFailureGetNoGateQuestion() async {
+        perception.labels = [9: "Send"]
+        executor.failNext = "#1 is no longer on screen; look again"
+        await startTask("email sam")
+        session.push(.messageStart, .textDelta("click #1\n"))
+        await executor.drain() // the click fails while the model is still writing
+        session.push(.textDelta("click #9\ndone"), .messageStop, .result(.ok))
+        await waitUntil("continuation") { session.sent.count == 2 }
+        XCTAssertFalse(executor.enqueued.contains(.confirm("Click “Send” in TestApp?")), "no question for a command that won't run")
+        XCTAssertFalse(executor.performed.contains(click(9)))
+        XCTAssertTrue(ui.questions.isEmpty)
+        XCTAssertTrue(session.sentTexts[1].contains("skipped 1 later command(s)"), session.sentTexts[1])
+    }
+
+    func testAMadeUpIdStopsTheBatchBeforeItRuns() async {
+        await startTask()
+        session.reply("click #99\ntype \"x\"\ndone")
+        await waitUntil("continuation") { session.sent.count == 2 }
+        XCTAssertTrue(executor.enqueued.isEmpty, "neither the click nor the typing is queued")
+        let message = session.sentTexts[1]
+        XCTAssertTrue(message.contains("no #99 in the latest screen"), message)
+        XCTAssertTrue(message.contains("1 later line(s) were not run"), message)
+        XCTAssertTrue(message.contains("your done was not accepted"), message)
+    }
+
+    func testAMadeUpIdAloneIsNotAFormatProblem() async {
+        await startTask()
+        session.reply("click #99\n")
+        await waitUntil("continuation") { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].hasSuffix("Continue the task. Reply with commands only."), session.sentTexts[1])
+    }
+
+    func testAnInstantCommandAfterATaskThatEndedOnAFailureRuns() async {
+        await startTask()
+        for turn in 1...3 {
+            executor.failNext = "failure \(turn)"
+            session.reply("click #1\ntype \"x\"\n")
+            if turn < 3 { await waitUntil("turn \(turn)") { session.sent.count == turn + 1 } }
+        }
+        await waitUntil("stopped") { controller.phase == .idle }
+        settings.instantCommands = true
+        controller.submit("scroll down", source: .voice)
+        await waitUntil { controller.phase == .idle && executor.performed.contains(.scroll(nil, dx: 0, dy: 5)) }
+    }
+
+    func testADisabledTargetIsNotRefusedWhileStreaming() async {
+        perception.disabled = [7] // Send turns on once the text is in
+        await startTask()
+        session.reply("set #5 \"hi\"\nclick #7\n")
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(executor.enqueued, [.set(.element(5), "hi"), click(7)])
+    }
+
+    func testAnUnterminatedTypeStopsTheBatch() async {
+        await startTask("message sam")
+        session.reply("type \"Hi Sam,\nkey enter\ndone")
+        await waitUntil("continuation") { session.sent.count == 2 }
+        XCTAssertTrue(executor.enqueued.isEmpty, "no half-typed message and no Return")
+        let message = session.sentTexts[1]
+        XCTAssertTrue(message.contains("unterminated quote: nothing was typed"), message)
+        XCTAssertTrue(message.contains("1 later line(s) were not run"), message)
+    }
+
+    func testAnInvalidLineAfterCommandsStopsTheBatch() async {
+        await startTask()
+        session.reply("click #2\nkey cmd+bogus\nclick #3\ndone")
+        await waitUntil("continuation") { session.sent.count == 2 }
+        XCTAssertEqual(executor.enqueued, [click(2)])
+        XCTAssertTrue(session.sentTexts[1].contains("could not run 'key cmd+bogus'"))
+    }
+
+    func testFailuresInThreeTurnsInARowEndTheTask() async {
+        await startTask()
+        for turn in 1...2 {
+            executor.failNext = "failure \(turn)"
+            session.reply("click #1\n")
+            await waitUntil("turn \(turn)") { session.sent.count == turn + 1 }
+        }
+        // A turn that works resets the count.
+        session.reply("click #2\n")
+        await waitUntil { session.sent.count == 4 }
+        for turn in 1...2 {
+            executor.failNext = "again \(turn)"
+            session.reply("click #1\n")
+            await waitUntil("turn \(turn)") { session.sent.count == 4 + turn }
+        }
+        executor.failNext = "#1 is covered"
+        session.reply("click #1\n")
+        await waitUntil("stopped") { controller.phase == .idle }
+        XCTAssertEqual(session.sent.count, 6)
+        XCTAssertEqual(ui.said.last, "I stopped: commands kept failing. The last one, “Click #1”, failed: #1 is covered")
+    }
+
+    func testAFailedDrawingDoesNotBlockDone() async {
+        await startTask("where is send?")
+        let circle = Action.annotate(Annotation(kind: .circle, target: .element(4)))
+        session.push(.messageStart, .textDelta("circle #4\n"))
+        controller.executorDidFail(circle, error: "#4 is no longer on screen")
+        session.push(.textDelta("done"), .messageStop, .result(.ok))
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(session.sent.count, 1)
+    }
+
+    // MARK: Checking done
+
+    func testDoneAfterAnUnchangedScreenIsRefusedOnce() async {
+        controller.doneCheckTimeout = .milliseconds(60)
+        controller.doneCheckInterval = .milliseconds(10)
+        perception.fixedWindowTitle = "Compose"
+        await startTask("send it")
+        session.reply("click #3\ndone")
+        await waitUntil("refusal") { session.sent.count == 2 }
+        let message = session.sentTexts[1]
+        XCTAssertTrue(message.contains("You wrote done, but the screen didn't change after “Click #3”"), message)
+        XCTAssertFalse(message.contains("looks the same"), "one note about it is enough")
+        XCTAssertNotEqual(controller.phase, .idle)
+
+        session.reply("done")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertFalse(ui.said.contains("I'm not certain the last step worked."))
+    }
+
+    func testASecondRefusedDoneEndsTheTaskUncertain() async {
+        controller.doneCheckTimeout = .milliseconds(40)
+        controller.doneCheckInterval = .milliseconds(10)
+        perception.fixedWindowTitle = "Compose"
+        await startTask("send it")
+        session.reply("click #3\ndone")
+        await waitUntil("refusal") { session.sent.count == 2 }
+        session.reply("key return\ndone")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(session.sent.count, 2)
+        XCTAssertEqual(ui.said.last, "I'm not certain the last step worked.")
+    }
+
+    func testDoneFinishesAsSoonAsTheScreenChanges() async {
+        controller.doneCheckInterval = .milliseconds(10)
+        perception.fixedWindowTitle = "Compose"
+        await startTask("send it")
+        session.reply("click #3\ndone")
+        await waitUntil("polling") { perception.calls.count >= 3 }
+        perception.fixedWindowTitle = nil // the message went out
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(session.sent.count, 1)
+    }
+
+    func testDoneAfterAWorkingClickCostsOneLook() async {
+        await startTask()
+        session.reply("click #3\ndone")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(perception.calls, [false, false])
+        XCTAssertEqual(session.sent.count, 1)
+    }
+
+    func testDoneWithoutACommitFinishesWithoutLooking() async {
+        await startTask()
+        session.reply("scroll down 5\ndone")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(perception.calls, [false])
+    }
+
+    func testLinesAfterDoneDontRun() async {
+        await startTask()
+        session.reply("done\nclick #3")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertTrue(executor.enqueued.isEmpty)
+    }
+
+    func testLinesAfterLookDontRun() async {
+        await startTask()
+        session.reply("click #1\nlook\nclick #2\n")
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(executor.enqueued, [click(1)])
+        XCTAssertTrue(session.sentTexts[1].contains("1 line(s) after look were not run"), session.sentTexts[1])
+    }
+
+    // MARK: Instant commands and the frontmost app
+
+    func testAppSpecificShortcutGoesToTheModelOutsideABrowser() async {
+        settings.instantCommands = true
+        controller.frontmostBundleID = { "com.apple.mail" }
+        controller.submit("refresh", source: .voice)
+        await waitUntil("model asked") { session.sent.count == 1 }
+        XCTAssertTrue(executor.enqueued.isEmpty, "⌘R would be Reply in Mail")
+    }
+
+    func testBrowserShortcutRunsInstantlyInABrowser() async {
+        settings.instantCommands = true
+        controller.frontmostBundleID = { "com.apple.Safari" }
+        controller.submit("refresh", source: .voice)
+        await waitUntil { controller.phase == .idle && !executor.performed.isEmpty }
+        XCTAssertEqual(executor.performed, [.key([KeyCombo(modifiers: [.command], key: "r")])])
+        XCTAssertTrue(session.sent.isEmpty)
+    }
+
+    func testAgainRepeatsAnInstantScroll() async {
+        settings.instantCommands = true
+        controller.submit("scroll down a lot", source: .voice)
+        await waitUntil { controller.phase == .idle && executor.performed.count == 1 }
+        controller.submit("again", source: .voice)
+        await waitUntil { controller.phase == .idle && executor.performed.count == 2 }
+        XCTAssertEqual(executor.performed, [.scroll(nil, dx: 0, dy: 15), .scroll(nil, dx: 0, dy: 15)])
+        XCTAssertTrue(session.sent.isEmpty)
+    }
+
     // MARK: Errors
 
     func testAuthErrorFromRealCLIOutput() async throws {

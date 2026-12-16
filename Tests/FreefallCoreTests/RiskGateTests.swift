@@ -145,4 +145,34 @@ final class RiskGateTests: XCTestCase {
         XCTAssertFalse(ElementCheck.labelChangeMatters(role: "AXButton", old: "", new: "Delete"), "nothing to compare")
         XCTAssertFalse(ElementCheck.labelChangeMatters(role: "AXStaticText", old: "Cancel", new: "Delete"), "not a button")
     }
+
+    // MARK: Model-written confirms
+
+    func testAConfirmCoversOnlyTheSameStep() {
+        let s = screen([element(1, "Send"), element(2, "Delete account"), element(3, "OK"),
+                        element(4, "This cannot be undone", role: "AXStaticText"), element(5, "Trash", role: "AXDockItem")])
+        func q(_ action: Action, opened: String? = nil) -> RiskGate.RiskQuestion {
+            RiskGate.riskQuestion(for: action, screen: s, openedApp: opened)!
+        }
+        XCTAssertTrue(RiskGate.covers("Send the email to Sam?", q(click(.element(1)))))
+        XCTAssertFalse(RiskGate.covers("Open settings?", q(click(.element(2)))))
+        XCTAssertFalse(RiskGate.covers("Delete the draft?", q(click(.element(2)))), "every word of the label")
+        XCTAssertFalse(RiskGate.covers("Remove this notification?", q(click(.element(2)))), "no synonyms")
+        XCTAssertTrue(RiskGate.covers("Delete my account?", q(click(.element(2)))))
+        XCTAssertTrue(RiskGate.covers("De\u{200B}lete account", q(click(.element(2)))))
+        let cmdReturn = q(.key([KeyCombo(modifiers: [.command], key: "return")]))
+        XCTAssertTrue(RiskGate.covers("Send the message?", cmdReturn))
+        XCTAssertFalse(RiskGate.covers("Save the file?", cmdReturn))
+        // Warning dialogs, the Trash and shell commands always ask.
+        XCTAssertFalse(RiskGate.covers("Click OK, this cannot be undone?", q(click(.element(3)))))
+        XCTAssertFalse(RiskGate.covers("Drag to Trash", q(.drag(from: .element(1), to: .element(5)))))
+        XCTAssertFalse(RiskGate.covers("Type sudo rm -rf in Terminal", q(.type("sudo rm -rf /tmp/x"))))
+        XCTAssertEqual(RiskGate.question(for: click(.element(1)), screen: s, openedApp: nil), q(click(.element(1))).text)
+    }
+
+    func testOnlyAConfirmAboutAPasswordCoversPasswordFields() {
+        XCTAssertTrue(PasswordCheck.confirmCovers("Type your password into the login field?"))
+        XCTAssertFalse(PasswordCheck.confirmCovers("Fill in the form?"))
+        XCTAssertFalse(PasswordCheck.confirmCovers("Click “Send” in Mail?"))
+    }
 }

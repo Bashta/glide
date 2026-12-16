@@ -3,13 +3,30 @@ import Foundation
 /// Requests simple enough to run without asking the model: "open Safari", "scroll down", "new tab".
 /// They still go through the risk gate and the executor's own checks. Anything this grammar doesn't
 /// recognize exactly, or an `open` that fails, goes to the model as usual.
+///
+/// Shortcuts depend on the app in front: ⌘R is Reload in a browser but Reply in Mail and Run in Xcode,
+/// ⌘T is a new tab in a browser but the Fonts panel in Mail, and ⌘W closes the whole window in an app
+/// without tabs. Those go to the model unless the frontmost app is one where they mean what was asked.
 public enum InstantCommands {
 
     /// The commands for `instruction`, or nil when it needs the model.
-    public static func actions(for instruction: String) -> [Action]? {
+    /// - Parameters:
+    ///   - frontmostBundleID: The app that will get the keys (nil when unknown: app-specific
+    ///     shortcuts then go to the model).
+    ///   - lastScroll: The last instant scroll and when it ran, for "again" / "more".
+    public static func actions(for instruction: String, frontmostBundleID: String? = nil,
+                               lastScroll: (at: Date, dy: Int)? = nil, now: Date = Date()) -> [Action]? {
         let text = normalized(instruction)
         guard !text.isEmpty, text.count <= 60 else { return nil }
-        if let keys = shortcuts[text] { return [.key([keys])] }
+        if let keys = globalShortcuts[text] { return [.key([keys])] }
+        // A gated phrase never falls through to `open` or `scroll` ("new tab" in Mail is not "open tab").
+        if let keys = tabShortcuts[text] {
+            return frontmostBundleID.map(KnownApps.tabbedBundleIDs.contains) == true ? [.key([keys])] : nil
+        }
+        if let keys = browserShortcuts[text] {
+            return frontmostBundleID.map(KnownApps.browserBundleIDs.contains) == true ? [.key([keys])] : nil
+        }
+        if let repeated = repeatScroll(text, lastScroll: lastScroll, now: now) { return [repeated] }
         if let scroll = scroll(text) { return [scroll] }
         if let open = open(text, original: instruction) { return [open] }
         return nil
@@ -17,20 +34,10 @@ public enum InstantCommands {
 
     // MARK: Grammar
 
-    private static let shortcuts: [String: KeyCombo] = [
-        "new tab": KeyCombo(modifiers: [.command], key: "t"),
-        "open a new tab": KeyCombo(modifiers: [.command], key: "t"),
-        "open new tab": KeyCombo(modifiers: [.command], key: "t"),
-        "close tab": KeyCombo(modifiers: [.command], key: "w"),
-        "close this tab": KeyCombo(modifiers: [.command], key: "w"),
-        "close the tab": KeyCombo(modifiers: [.command], key: "w"),
+    /// Shortcuts that mean the same in nearly every Mac app.
+    private static let globalShortcuts: [String: KeyCombo] = [
         "new window": KeyCombo(modifiers: [.command], key: "n"),
         "open a new window": KeyCombo(modifiers: [.command], key: "n"),
-        "reopen closed tab": KeyCombo(modifiers: [.command, .shift], key: "t"),
-        "reload": KeyCombo(modifiers: [.command], key: "r"),
-        "reload the page": KeyCombo(modifiers: [.command], key: "r"),
-        "refresh": KeyCombo(modifiers: [.command], key: "r"),
-        "refresh the page": KeyCombo(modifiers: [.command], key: "r"),
         "undo": KeyCombo(modifiers: [.command], key: "z"),
         "redo": KeyCombo(modifiers: [.command, .shift], key: "z"),
         "copy": KeyCombo(modifiers: [.command], key: "c"),
@@ -43,13 +50,53 @@ public enum InstantCommands {
         "find": KeyCombo(modifiers: [.command], key: "f"),
         "zoom in": KeyCombo(modifiers: [.command], key: "="),
         "zoom out": KeyCombo(modifiers: [.command], key: "-"),
+    ]
+
+    /// Tab shortcuts, only for apps with tabs (`KnownApps.tabbedBundleIDs`).
+    private static let tabShortcuts: [String: KeyCombo] = [
+        "new tab": KeyCombo(modifiers: [.command], key: "t"),
+        "open a new tab": KeyCombo(modifiers: [.command], key: "t"),
+        "open new tab": KeyCombo(modifiers: [.command], key: "t"),
+        "close tab": KeyCombo(modifiers: [.command], key: "w"),
+        "close this tab": KeyCombo(modifiers: [.command], key: "w"),
+        "close the tab": KeyCombo(modifiers: [.command], key: "w"),
+        "reopen closed tab": KeyCombo(modifiers: [.command, .shift], key: "t"),
         "next tab": KeyCombo(modifiers: [.command, .shift], key: "]"),
         "previous tab": KeyCombo(modifiers: [.command, .shift], key: "["),
     ]
 
+    /// Browser shortcuts, only for browsers (`KnownApps.browserBundleIDs`).
+    private static let browserShortcuts: [String: KeyCombo] = [
+        "reload": KeyCombo(modifiers: [.command], key: "r"),
+        "reload the page": KeyCombo(modifiers: [.command], key: "r"),
+        "refresh": KeyCombo(modifiers: [.command], key: "r"),
+        "refresh the page": KeyCombo(modifiers: [.command], key: "r"),
+        "go back": KeyCombo(modifiers: [.command], key: "["),
+        "go forward": KeyCombo(modifiers: [.command], key: "]"),
+    ]
+
+    /// How long after an instant scroll "again" or "more" repeats it.
+    static let repeatScrollWindow: TimeInterval = 15
+
+    /// "again" / "more" repeat the last instant scroll, "a little more" by half, shortly after it.
+    private static func repeatScroll(_ text: String, lastScroll: (at: Date, dy: Int)?, now: Date) -> Action? {
+        guard let lastScroll, lastScroll.dy != 0, now.timeIntervalSince(lastScroll.at) <= repeatScrollWindow else { return nil }
+        switch text {
+        case "again", "more": return .scroll(nil, dx: 0, dy: lastScroll.dy)
+        case "a little more", "a bit more":
+            let half = lastScroll.dy / 2
+            return .scroll(nil, dx: 0, dy: half == 0 ? lastScroll.dy.signum() : half)
+        default: return nil
+        }
+    }
+
+    /// Lines in a "page down".
+    static let pageLines = 25
+
     private static func scroll(_ text: String) -> Action? {
-        let amounts: [String: Int] = ["": 5, " a bit": 2, " a little": 2, " a lot": 15, " more": 5]
+        let amounts: [String: Int] = ["": 5, " a bit": 2, " a little": 2, " a lot": 15, " more": 5, " a page": pageLines]
         for (direction, sign) in [("down", 1), ("up", -1)] {
+            if text == "page \(direction)" { return .scroll(nil, dx: 0, dy: sign * pageLines) }
             for (suffix, lines) in amounts where text == "scroll \(direction)\(suffix)" {
                 return .scroll(nil, dx: 0, dy: sign * lines)
             }
@@ -107,6 +154,22 @@ public enum InstantCommands {
         while let last = t.last, ".!?".contains(last) { t.removeLast() }
         return t
     }
+}
+
+/// Bundle ids of apps whose shortcuts instant commands rely on.
+public enum KnownApps {
+    /// Browsers: ⌘R reloads, ⌘[ and ⌘] go back and forward. Keep in step with
+    /// `AppLauncher.browserBundleIDs` (the app target's list for loading pages in the current tab).
+    public static let browserBundleIDs: Set<String> = [
+        "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "com.google.Chrome.canary",
+        "company.thebrowser.Browser", "com.brave.Browser", "com.microsoft.edgemac", "org.mozilla.firefox",
+        "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "app.zen-browser.zen", "org.chromium.Chromium",
+    ]
+
+    /// Apps where ⌘T, ⌘W and ⇧⌘[ ] mean tabs: the browsers, Finder and the terminals.
+    public static let tabbedBundleIDs: Set<String> = browserBundleIDs.union([
+        "com.apple.finder", "com.apple.Terminal", "com.googlecode.iterm2",
+    ])
 }
 
 /// Short tips about an app's quirks, shown to the model in the `<screen>` block while that app is in front.

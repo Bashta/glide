@@ -91,15 +91,18 @@ public enum ActionParser {
             return parseScroll(&cursor, line: line)
 
         case "type", "write", "input", "enter_text", "typetext":
-            guard let text = cursor.restAsString(), !text.isEmpty else {
+            if looksLikeSentence(verb: first, rest: cursor, line: line) { return .prose(line) }
+            guard let (text, unterminated) = cursor.restAsStringChecked(), !text.isEmpty else {
                 return .invalid(line: line, reason: "type needs text: type \"hello\"")
             }
+            if unterminated { return .invalid(line: line, reason: unterminatedQuoteReason) }
             return .action(.type(text))
 
         case "set", "fill", "replace", "settext":
             guard let t = cursor.target() else { return .invalid(line: line, reason: "set needs a target and text: set #7 \"hello\"") }
             cursor.skip(words: ["to", "="])
-            let text = cursor.restAsString() ?? ""
+            let (text, unterminated) = cursor.restAsStringChecked() ?? ("", false)
+            if unterminated { return .invalid(line: line, reason: unterminatedQuoteReason) }
             return .action(.set(t, text))
 
         case "key", "keys", "press", "hotkey", "shortcut", "keypress", "keystroke":
@@ -107,6 +110,10 @@ public enum ActionParser {
 
         case "open", "launch", "goto", "go", "navigate", "visit", "activate":
             cursor.skip(words: ["to", "app"])
+            if first.text.first?.isUppercase == true, let next = cursor.peek(), !next.quoted,
+               sentenceStarters.contains(next.text.lowercased()) {
+                return .prose(line) // "Open the settings app to change it."
+            }
             guard let target = cursor.restAsString(), !target.isEmpty else {
                 return .invalid(line: line, reason: "open needs an app name or URL: open \"Safari\"")
             }
@@ -159,6 +166,21 @@ public enum ActionParser {
             }
             return .invalid(line: line, reason: "unknown command \"\(first.text)\"")
         }
+    }
+
+    /// Why a `type` or `set` line whose quote never closes is not run. Typing the part before the line
+    /// break and pressing a later `key enter` would send a half-written message.
+    public static let unterminatedQuoteReason = "unterminated quote: nothing was typed; close the quote and use \\n for line breaks"
+
+    /// Words that start a sentence rather than an app name after a capitalized "Open".
+    private static let sentenceStarters: Set<String> = ["the", "a", "an", "it", "this", "that", "your", "my", "up", "into"]
+
+    /// A capitalized `Type` followed by unquoted words is a sentence the model wrote ("Type the name of the
+    /// file"), not a command: two or more words, or a line ending like a sentence.
+    private static func looksLikeSentence(verb: Token, rest: ArgCursor, line: String) -> Bool {
+        guard verb.text.first?.isUppercase == true, let next = rest.peek(), !next.quoted else { return false }
+        let remaining = rest.tokens.count - rest.index
+        return remaining >= 2 || line.last.map { ".!?:".contains($0) } == true
     }
 
     // MARK: Commands
@@ -303,6 +325,8 @@ public enum ActionParser {
         var quoted: Bool
         /// Offset (in Characters) of the token's first character in the line.
         var offset: Int
+        /// A quoted token whose closing quote never came: it took the rest of the line.
+        var unterminated = false
     }
 
     static func tokenize(_ line: String) -> [Token] {
@@ -342,8 +366,8 @@ public enum ActionParser {
                     s.append(c)
                     i += 1
                 }
-                _ = closed // An unterminated quote takes the rest of the line.
-                tokens.append(Token(text: s, quoted: true, offset: start))
+                // An unterminated quote takes the rest of the line; text commands refuse it.
+                tokens.append(Token(text: s, quoted: true, offset: start, unterminated: !closed))
                 continue
             }
             let start = i
@@ -479,6 +503,12 @@ public enum ActionParser {
             index = tokens.count
             let rest = String(chars[start...]).trimmingCharacters(in: .whitespaces)
             return rest.isEmpty ? nil : Self.unescape(Self.stripEnclosingQuotes(rest))
+        }
+
+        /// `restAsString()`, and whether its text came from a quote that was never closed.
+        mutating func restAsStringChecked() -> (String, unterminated: Bool)? {
+            let unterminated = peek().map { $0.quoted && $0.unterminated } ?? false
+            return restAsString().map { ($0, unterminated) }
         }
 
         /// `'text'`, `‘text’` or `` `text` `` → `text`.

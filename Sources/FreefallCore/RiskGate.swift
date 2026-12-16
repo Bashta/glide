@@ -7,62 +7,103 @@ import Foundation
 /// apps), ⇧⌘D in Mail, and Return or a `\n` in a messaging app, where Return sends.
 ///
 /// Labels are matched in English only; this backs up the model's own `confirm`, it doesn't replace it.
+///
+/// A model-written `confirm` right before the risky command waives the gate's own question only when
+/// it names the same step (see `covers`): otherwise an injected `confirm "Open settings?"` followed by
+/// a click on "Delete account" would get the harmless text approved and the deletion run unasked.
 enum RiskGate {
 
+    /// A question for the user, and the words a model-written `confirm` must contain to stand in for it.
+    struct RiskQuestion: Equatable {
+        var text: String
+        /// Every one of these words must appear in the confirm. Empty: no confirm can stand in for it.
+        var waiverWords: Set<String>
+    }
+
     /// The question to ask before `action`, or nil when it needs no approval.
+    static func question(for action: Action, screen: ScreenObservation?, openedApp: String?) -> String? {
+        riskQuestion(for: action, screen: screen, openedApp: openedApp)?.text
+    }
+
+    /// The question to ask before `action`, with what a model-written `confirm` must say to cover it.
     /// - Parameters:
     ///   - screen: The observation the model is acting on (element ids refer to it).
     ///   - openedApp: The target of an `open` earlier in the same batch: later keys and typing
     ///     probably go to that app rather than the one on `screen`.
-    static func question(for action: Action, screen: ScreenObservation?, openedApp: String?) -> String? {
+    static func riskQuestion(for action: Action, screen: ScreenObservation?, openedApp: String?) -> RiskQuestion? {
         let appName = openedApp ?? screen?.appName ?? "the app"
         switch action {
         case let .click(target, button, _, _):
             guard button == .left, let screen, let element = element(at: target, in: screen) else { return nil }
-            if let label = riskyLabel(element) { return "Click “\(label)” in \(screen.appName)?" }
+            if let label = riskyLabel(element) {
+                return RiskQuestion(text: "Click “\(label)” in \(screen.appName)?", waiverWords: waiverWords(label))
+            }
             if let warning = confirmsWarning(element, in: screen) {
-                return "Click “\(ObservationFormatter.clean(element.label, max: 40))” in \(screen.appName)? The screen says “\(warning)”."
+                return RiskQuestion(text: "Click “\(ObservationFormatter.clean(element.label, max: 40))” in \(screen.appName)? The screen says “\(warning)”.",
+                                    waiverWords: [])
             }
             return nil
 
         case let .drag(_, to):
             guard let screen, let element = element(at: to, in: screen, roles: nil),
                   isTrash(element.label) else { return nil }
-            return "Drag to “\(ObservationFormatter.clean(element.label, max: 40))” in \(screen.appName)? It deletes what you drop."
+            return RiskQuestion(text: "Drag to “\(ObservationFormatter.clean(element.label, max: 40))” in \(screen.appName)? It deletes what you drop.",
+                                waiverWords: [])
 
         case let .type(text), let .set(_, text):
             if let command = dangerousShellText(text) {
-                return "Type “\(command.truncatedForDisplay(40))” in \(appName)? It can change or delete files."
+                return RiskQuestion(text: "Type “\(command.truncatedForDisplay(40))” in \(appName)? It can change or delete files.",
+                                    waiverWords: [])
             }
             guard text.contains(where: \.isNewline), isMessagingApp(screen: screen, openedApp: openedApp) else { return nil }
-            return "Type “\(text.truncatedForDisplay(40))” in \(appName)? Return sends the message."
+            return RiskQuestion(text: "Type “\(text.truncatedForDisplay(40))” in \(appName)? Return sends the message.",
+                                waiverWords: ["send"])
 
         case let .key(combos):
             // Return or Space on a focused Send / Delete button presses it.
             if let screen, openedApp == nil,
                combos.contains(where: { ["return", "keypadenter", "space"].contains($0.key) && $0.modifiers.isEmpty }),
                let focused = screen.elements.first(where: \.focused), let label = riskyLabel(focused) {
-                return "Press “\(label)” in \(screen.appName)? It's the focused button."
+                return RiskQuestion(text: "Press “\(label)” in \(screen.appName)? It's the focused button.",
+                                    waiverWords: waiverWords(label))
             }
             for combo in combos where combo.key == "return" || combo.key == "keypadenter" {
                 let modifiers = Set(combo.modifiers)
                 if modifiers.contains(.command) || modifiers.contains(.control) {
                     let shortcut = KeyCombo(modifiers: combo.modifiers, key: "Return").displayName
-                    return "Press \(shortcut) in \(appName)? It usually sends or submits."
+                    return RiskQuestion(text: "Press \(shortcut) in \(appName)? It usually sends or submits.", waiverWords: ["send"])
                 }
                 if modifiers.isDisjoint(with: [.shift, .option]), isMessagingApp(screen: screen, openedApp: openedApp) {
-                    return "Press Return in \(appName)? It sends the message."
+                    return RiskQuestion(text: "Press Return in \(appName)? It sends the message.", waiverWords: ["send"])
                 }
             }
             let inMail = openedApp.map { normalizedAppName($0) == "mail" } ?? (screen?.bundleID == "com.apple.mail")
             if inMail, combos.contains(where: { $0.key == "d" && Set($0.modifiers) == [.command, .shift] }) {
-                return "Send the message (⇧⌘D)?"
+                return RiskQuestion(text: "Send the message (⇧⌘D)?", waiverWords: ["send"])
             }
             return nil
 
         default:
             return nil
         }
+    }
+
+    // MARK: Model-written confirms
+
+    /// Small words a confirm may leave out ("Delete account" is covered by "Delete my account?").
+    private static let waiverStopwords: Set<String> = ["to", "the", "a", "an", "your", "my", "now", "this", "it"]
+
+    /// The words of a risky label a confirm must repeat: all of them but the stopwords.
+    static func waiverWords(_ label: String) -> Set<String> {
+        Set(words(label)).subtracting(waiverStopwords)
+    }
+
+    /// Whether a model-written `confirm` names the same step as the gate's question, so asking again
+    /// would be redundant. A wrong "no" costs one extra prompt; a wrong "yes" skips a safety question,
+    /// so this matches the target's own words rather than synonyms ("Remove this notification?" does
+    /// not cover "Delete account", and "Delete the draft?" doesn't either).
+    static func covers(_ confirmText: String, _ question: RiskQuestion) -> Bool {
+        !question.waiverWords.isEmpty && Set(words(confirmText)).isSuperset(of: question.waiverWords)
     }
 
     // MARK: Buttons
@@ -214,5 +255,16 @@ public enum ElementCheck {
         let newRisky = RiskGate.riskyLabel(UIElementInfo(id: 0, role: role, label: new, frame: .zero)) != nil
         if oldRisky != newRisky { return true }
         return oldRisky && newRisky && oldWords.first != newWords.first
+    }
+}
+
+/// Which approvals cover typing into a password field.
+public enum PasswordCheck {
+    /// Whether an approved `confirm` covers the executor's password-field prompt for the next command:
+    /// only when it says it is about a password. The gate's own questions never do, and neither does a
+    /// generic "Fill in the form?".
+    public static func confirmCovers(_ message: String) -> Bool {
+        let words = Set(RiskGate.words(message))
+        return words.contains("password") || words.contains("passcode") || words.contains("passwords")
     }
 }

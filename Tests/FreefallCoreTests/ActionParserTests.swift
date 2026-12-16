@@ -103,9 +103,34 @@ final class ActionParserTests: XCTestCase {
         XCTAssertEqual(action("type \"back\\\\slash\""), .type("back\\slash"))
         XCTAssertEqual(action("type “curly quotes”"), .type("curly quotes"))
         XCTAssertEqual(action("type „low quotes“"), .type("low quotes"))
-        XCTAssertEqual(action("type \"unterminated rest"), .type("unterminated rest"))
         XCTAssertEqual(action("write \"x\""), .type("x"))
         XCTAssertEqual(action("input \"don't stop\""), .type("don't stop"))
+    }
+
+    func testUnterminatedQuoteTypesNothing() {
+        // A half-written message must not be typed (a later `key enter` would send it).
+        assertInvalid("type \"unterminated rest", contains: "unterminated quote: nothing was typed")
+        assertInvalid("type \"Hi Sam,", contains: "use \\n for line breaks")
+        assertInvalid("set #7 \"abc", contains: "unterminated quote")
+        XCTAssertEqual(ActionParser.parse(line: "type \"Hi\"\n"), .action(.type("Hi")))
+        // Messages and questions stay lenient: a cut-off one does no harm.
+        XCTAssertEqual(action("say \"hello"), .say("hello"))
+        XCTAssertEqual(action("confirm \"Send it?"), .confirm("Send it?"))
+        XCTAssertEqual(action("open \"Safari"), .open("Safari"))
+        XCTAssertEqual(action("type “Hi”"), .type("Hi"))
+    }
+
+    func testCapitalizedSentencesAreProse() {
+        XCTAssertEqual(ActionParser.parse(line: "Type the query into search"), .prose("Type the query into search"))
+        XCTAssertEqual(ActionParser.parse(line: "Write a haiku."), .prose("Write a haiku."))
+        XCTAssertEqual(action("Type \"hello\""), .type("hello"))
+        XCTAssertEqual(action("Type hello"), .type("hello"))
+        XCTAssertEqual(action("type hello world"), .type("hello world"))
+        XCTAssertEqual(action("Open System Settings"), .open("System Settings"))
+        XCTAssertEqual(action("Open Safari"), .open("Safari"))
+        XCTAssertEqual(ActionParser.parse(line: "Open the settings app"), .prose("Open the settings app"))
+        XCTAssertEqual(ActionParser.parse(line: "Go to the Downloads folder."), .prose("Go to the Downloads folder."))
+        XCTAssertEqual(action("open the settings"), .open("the settings"), "lowercase is still a command")
     }
 
     func testTypeUnquotedRestOfLine() {

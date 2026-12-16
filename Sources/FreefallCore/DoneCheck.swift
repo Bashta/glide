@@ -1,0 +1,71 @@
+import Foundation
+
+/// Decides whether a `done` written in the same turn as UI commands can be trusted: the screen must
+/// have changed after a click or Return, and an app the batch opened must be in front.
+///
+/// Only the accessibility tree is compared, so screens it can't describe well (too few elements, a cut
+/// short list, coordinate clicks on canvases) are never refused: a pixel-only change would look like
+/// no change. `set` and `type` are left out on purpose: the field's value may not show in the tree.
+///
+/// Known limit: "before" is the screen at the start of the turn, not right before the last command, so
+/// in `set #4 "hi"`, `click #9`, `done` the `set` alone counts as a change.
+public enum DoneCheck {
+
+    /// Whether `refusal` could refuse at all, so a done turn without a click, Return or app `open`
+    /// finishes without another look at the screen.
+    public static func needsCheck(lastUIAction: Action?, openedApp: String?) -> Bool {
+        isCommitting(lastUIAction) || openedApp.map(isAppName) == true
+    }
+
+    /// Why the done should not be accepted yet, or nil when nothing speaks against it.
+    /// - Parameters:
+    ///   - before: The fingerprint of the screen the turn acted on (`ScreenFingerprint`).
+    ///   - after: A fresh observation taken after the batch ran.
+    ///   - openedApp: The target of the batch's last `open`.
+    ///   - sparseThreshold: Screens with fewer elements than this (menu bar excluded) are never called unchanged.
+    public static func refusal(lastUIAction: Action?, before: Int?, after: ScreenObservation, openedApp: String?,
+                               sparseThreshold: Int) -> String? {
+        if let openedApp, isAppName(openedApp), !after.appName.isEmpty, !sameApp(openedApp, front: after.appName) {
+            return "“\(openedApp)” is not in front (\(after.appName) is)"
+        }
+        guard let action = lastUIAction, isCommitting(action), let before, !after.truncated,
+              after.elements.filter({ !$0.isMenuBarItem }).count >= sparseThreshold,
+              let fingerprint = ScreenFingerprint.of(after), fingerprint == before else { return nil }
+        return "the screen didn't change after “\(action.shortDescription)”"
+    }
+
+    /// A click on a listed element, or a key press that includes Return or Enter: the commands that
+    /// usually commit something visible.
+    static func isCommitting(_ action: Action?) -> Bool {
+        switch action {
+        case let .click(.element, _, _, _)?:
+            return true
+        case let .key(combos)?:
+            return combos.contains { ["return", "enter", "keypadenter"].contains($0.key) }
+        default:
+            return false
+        }
+    }
+
+    /// Whether an `open` target names an app (not a URL, path, file or domain).
+    static func isAppName(_ target: String) -> Bool {
+        let name = normalized(target)
+        guard !name.isEmpty else { return false }
+        return !name.contains(":") && !name.contains("/") && !name.hasPrefix("~") && !name.contains(".")
+    }
+
+    /// Lenient app-name match: case-insensitive, ".app" ignored, either name inside the other ("Chrome"
+    /// is "Google Chrome"). Finder in front also counts: opening a folder or a file's app often leaves it there.
+    static func sameApp(_ opened: String, front: String) -> Bool {
+        let a = normalized(opened)
+        let b = normalized(front)
+        guard !a.isEmpty, !b.isEmpty else { return true }
+        return a.contains(b) || b.contains(a) || b == "finder"
+    }
+
+    private static func normalized(_ name: String) -> String {
+        var n = name.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'“”‘’"))).lowercased()
+        if n.hasSuffix(".app") { n.removeLast(4) }
+        return n
+    }
+}
