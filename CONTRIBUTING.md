@@ -6,7 +6,7 @@ For security problems, don't open a public issue; see [SECURITY.md](SECURITY.md)
 
 ## Setup
 
-You need macOS 14 or later and Xcode 15.3 or later, with Swift 5.10 or newer (or the matching command line tools, `xcode-select --install`). Older Xcode 15 releases ship Swift 5.9, which can't compile the `nonisolated(unsafe)` stored properties the app uses. There are no third-party dependencies.
+You need macOS 14 or later and Xcode 16 or later, with Swift 6.0 or newer (or the matching command line tools, `xcode-select --install`); Xcode 26 (Swift 6.2) or later also builds the SpeechAnalyzer voice engine. The one third-party dependency is [FluidAudio](https://github.com/FluidInference/FluidAudio) (Apache-2.0), pinned to a commit in `Package.swift` and `Package@swift-6.2.swift` (keep the two manifests in sync), which runs the on-device voice model.
 
 ```sh
 git clone <your fork> Glide
@@ -36,7 +36,7 @@ If logic can live in GlideCore behind a protocol, put it there so it can be test
 
 Match the code around you. In particular:
 
-- Swift 5.10 (Xcode 15.3 or later), macOS 14 APIs, no third-party packages.
+- Swift 6.0 (Xcode 16) or later in Swift 5 language mode, macOS 14 APIs (newer ones behind `#available`, and SDK-only ones behind `#if compiler(>=6.2)`), no third-party packages besides FluidAudio.
 - Doc comments (`///`) on types and on anything non-obvious. Explain why, not what.
 - Small, focused helpers over long functions.
 - No force unwraps of runtime data (network responses, accessibility values, user input, settings). Force-unwrapping a literal URL in a preset is fine.
