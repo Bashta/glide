@@ -231,7 +231,7 @@ private struct CommandBarTranscribingRow: View {
 
     var body: some View {
         CommandBarRow(model: model, glyph: .ember, allowsMinimize: true) {
-            HStack(alignment: .lastTextBaseline, spacing: 3) {
+            HStack(alignment: .lastTextBaseline, spacing: 2) {
                 Text(model.settlingTranscript ?? "")
                     .font(.system(size: 15))
                     .foregroundStyle(.primary)
@@ -445,13 +445,16 @@ private struct CommandBarArc: View {
     }
 }
 
-/// Three dots that pulse in turn after committed words; a still "…" under Reduce Motion.
+/// Three dots that pulse in turn after committed words; a still "…" under Reduce Motion. They sit on the
+/// text baseline like a real ellipsis and share the words' dimmed tone (never brighter than the text).
 private struct CommandBarEllipsis: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The committed words are primary at 60%; the dots peak at the same tone.
+    private static let tone: Double = 0.6
 
     var body: some View {
         if reduceMotion {
-            Text("…").font(.system(size: 15)).foregroundStyle(.secondary)
+            Text("…").font(.system(size: 15)).foregroundStyle(.primary).opacity(Self.tone)
         } else {
             TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
                 let t = context.date.timeIntervalSinceReferenceDate
@@ -462,10 +465,12 @@ private struct CommandBarEllipsis: View {
                         Circle()
                             .fill(Color.primary)
                             .frame(width: 3, height: 3)
-                            .opacity(0.3 + 0.7 * wave)
+                            .opacity(Self.tone * (0.3 + 0.7 * wave))
                     }
                 }
-                .padding(.bottom, 4)
+                // Bottom of the dots on the words' baseline (a shape's baseline is its bottom edge).
+                .alignmentGuide(.lastTextBaseline) { $0[.bottom] }
+                .accessibilityHidden(true)
             }
         }
     }

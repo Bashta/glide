@@ -108,7 +108,8 @@ final class CommandPanelController: PanelPresenting {
             NotificationCenter.default.publisher(for: name, object: panel)
                 .sink { [weak self] _ in
                     MainActor.assumeIsolated {
-                        guard let self, self.model.panelIsKey != self.panel.isKeyWindow else { return }
+                        // While fading out the bar keeps its look (the keyboard already went back).
+                        guard let self, !self.isHiding, self.model.panelIsKey != self.panel.isKeyWindow else { return }
                         self.model.panelIsKey = self.panel.isKeyWindow
                     }
                 }
@@ -211,6 +212,8 @@ final class CommandPanelController: PanelPresenting {
         presentationGeneration += 1
         let wasOnScreen = panel.isVisible
         isHiding = false
+        // Shown again mid-fade: the key state was frozen for the fade.
+        if !isSnapshotMode, model.panelIsKey != panel.isKeyWindow { model.panelIsKey = panel.isKeyWindow }
         if !wasOnScreen {
             layoutScreen = Self.screenWithMouse()
             applyFrame(targetFrame())
@@ -229,6 +232,9 @@ final class CommandPanelController: PanelPresenting {
             context.duration = reduce ? 0.1 : 0.16
             context.timingFunction = CAMediaTimingFunction(name: reduce ? .linear : .easeOut)
             panel.animator().alphaValue = 1
+        } completionHandler: { [weak self] in
+            // The shadow was taken from the content at 97% scale: take it again at full size.
+            MainActor.assumeIsolated { self?.panel.invalidateShadow() }
         }
         if reduce {
             model.presentScale = 1
@@ -241,7 +247,14 @@ final class CommandPanelController: PanelPresenting {
         resolveConfirmation(false, restoreFocus: false)
         guard panel.isVisible, !isHiding else { return }
         isHiding = true
-        if isSnapshotMode { model.panelIsKey = false }
+        if isSnapshotMode {
+            model.panelIsKey = false
+        } else if panel.isKeyWindow {
+            // Give the keyboard back now, not after the fade: keys typed meanwhile belong to the user's
+            // app, never to the fading field (a Return there would submit the draft).
+            panel.orderOut(nil)
+            panel.orderFrontRegardless()
+        }
         model.autoShown = false
         model.isHovered = false
         pointer.location = nil
@@ -260,6 +273,7 @@ final class CommandPanelController: PanelPresenting {
                 self.panel.orderOut(nil)
                 self.panel.alphaValue = 1
                 self.model.presentScale = 1
+                if self.model.panelIsKey { self.model.panelIsKey = false }
             }
         }
     }
@@ -673,18 +687,26 @@ final class CommandPanelController: PanelPresenting {
         shrinkTask = nil
         if reduceMotion {
             applyFrame(target)
-            return
+        } else {
+            let visible = layoutVisibleFrame()
+            let plan = CommandBarLayout.plan(current: panel.frame.size, target: target.size)
+            let immediate = anchor.frame(size: plan.immediate, in: visible)
+            if !immediate.equalTo(panel.frame) { applyFrame(immediate) }
         }
-        let visible = layoutVisibleFrame()
-        let plan = CommandBarLayout.plan(current: panel.frame.size, target: target.size)
-        let immediate = anchor.frame(size: plan.immediate, in: visible)
-        if !immediate.equalTo(panel.frame) { applyFrame(immediate) }
-        guard plan.needsDeferred else { return }
+        // Once the content has settled: the exact frame (a shrink waits until now), then the shadow. The
+        // window shadow follows the content's shape only when invalidated, so a grow (applied before the
+        // content animates into it) needs this second pass too, or the shadow keeps the old, smaller shape.
+        let settle = reduceMotion ? 0.05 : CommandBarTiming.shrinkDelay
         shrinkTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(CommandBarTiming.shrinkDelay)) } catch { return }
-            guard let self else { return }
+            do { try await Task.sleep(for: .seconds(settle)) } catch { return }
+            guard let self, self.panel.isVisible else { return }
             self.shrinkTask = nil
-            self.applyFrame(self.targetFrame())
+            let settled = self.targetFrame()
+            if settled.equalTo(self.panel.frame) {
+                self.panel.invalidateShadow()
+            } else {
+                self.applyFrame(settled)
+            }
         }
     }
 
