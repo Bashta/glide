@@ -458,6 +458,24 @@ final class ScreenHistoryCompactionTests: XCTestCase {
         XCTAssertEqual(HTTPModelHistory.compactScreens(in: compact), compact, "idempotent")
     }
 
+    func testCompactionRemovesAnUnchangedChangeListAndKeepsNotesAboutTheScreen() {
+        var memory = ScreenListMemory()
+        let canvas = Canvas(displayFrame: CGRect(x: 0, y: 0, width: 1280, height: 800), size: CGSize(width: 1280, height: 800))
+        let elements = (1...5).map {
+            UIElementInfo(id: $0, role: "AXButton", label: "B\($0)", frame: CGRect(x: 10, y: 30 * $0, width: 40, height: 20))
+        }
+        let obs = ScreenObservation(appName: "Mail", pid: 1, windowTitle: "W", canvas: canvas, elements: elements)
+        _ = memory.render(obs)
+        let same = memory.render(obs)
+        XCTAssertTrue(same.text.contains("elements: same as the full list"))
+        XCTAssertFalse(HTTPModelHistory.compactScreens(in: same.text).contains("elements: same"))
+
+        let blind = ObservationFormatter.format(ScreenObservation(appName: "Mail", canvas: canvas, accessibilityAvailable: false))
+        XCTAssertTrue(HTTPModelHistory.compactScreens(in: blind).contains("elements: unavailable"), "kept as before")
+        let empty = ObservationFormatter.format(ScreenObservation(appName: "Mail", canvas: canvas))
+        XCTAssertTrue(HTTPModelHistory.compactScreens(in: empty).contains("elements: none found"), "kept as before")
+    }
+
     func testTheFullListAChangeListBuildsOnIsSpared() {
         let (full, change) = screens()
         XCTAssertTrue(HTTPModelHistory.hasFullElementList(full))

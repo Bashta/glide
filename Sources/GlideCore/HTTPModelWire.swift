@@ -184,7 +184,9 @@ enum HTTPModelHistory {
                 output.append(line)
                 continue
             }
-            let isElementLine = line.hasPrefix("#") || line.hasPrefix("elements:") || line.hasPrefix("menu: ")
+            // "elements: unavailable…" and "elements: none found…" are notes about that screen, kept as before.
+            let isListHeader: Bool = line == "elements:" || line.hasPrefix("elements: same ")
+            let isElementLine = line.hasPrefix("#") || isListHeader || line.hasPrefix("menu: ")
                 || line.hasPrefix("running apps: ") || line.hasPrefix("… (list truncated")
                 || line == "changed:" || line == "added:" || line.hasPrefix("removed: #")
             if isElementLine {
