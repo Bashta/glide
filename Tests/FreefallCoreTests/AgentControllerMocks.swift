@@ -92,14 +92,21 @@ final class MockPerception: Perceiving {
             await withCheckedContinuation { held = $0 }
         }
         if Task.isCancelled { cancelledCalls += 1 }
-        let menu = (0..<menuItems).map {
-            UIElementInfo(id: 100 + $0, role: "AXMenuBarItem", label: "Menu\($0)", frame: CGRect(x: 10 * $0, y: 0, width: 10, height: 10), isMenuBarItem: true)
+        var menu: [UIElementInfo] = []
+        for index in 0..<menuItems {
+            let frame = CGRect(x: CGFloat(10 * index), y: 0, width: 10, height: 10)
+            menu.append(UIElementInfo(id: 100 + index, role: "AXMenuBarItem", label: "Menu\(index)", frame: frame, isMenuBarItem: true))
         }
-        let rest = (0..<elementCount).map {
-            UIElementInfo(id: $0 + 1, role: "AXButton", label: labels[$0 + 1] ?? "Button \($0 + 1)",
-                          frame: CGRect(x: 20, y: 30 * $0, width: 40, height: 20), enabled: !disabled.contains($0 + 1))
+        var rest: [UIElementInfo] = []
+        for index in 0..<elementCount {
+            let id: Int = index + 1
+            let label: String = labels[id] ?? "Button \(id)"
+            let frame = CGRect(x: 20, y: CGFloat(30 * index), width: 40, height: 20)
+            let enabled: Bool = !disabled.contains(id)
+            rest.append(UIElementInfo(id: id, role: "AXButton", label: label, frame: frame, enabled: enabled))
         }
-        return ScreenObservation(appName: appName, pid: pid, windowTitle: windowTitleForCall?(n) ?? fixedWindowTitle ?? "Window \(n)", canvas: .unknown,
+        let title: String = windowTitleForCall?(n) ?? fixedWindowTitle ?? "Window \(n)"
+        return ScreenObservation(appName: appName, pid: pid, windowTitle: title, canvas: .unknown,
                                  elements: menu + rest,
                                  screenshotJPEG: includeScreenshot && screenRecordingAvailable ? Data([0xFF, 0xD8, 0xFF]) : nil,
                                  accessibilityAvailable: accessibilityAvailable,

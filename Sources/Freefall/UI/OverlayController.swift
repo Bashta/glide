@@ -736,15 +736,17 @@ private struct OverlayDismissButton: View {
     let action: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
+    private var fill: Color { colorScheme == .dark ? Color(white: 0.14).opacity(0.95) : Color.white }
+    private var rim: Color { colorScheme == .dark ? Color.white.opacity(0.2) : Color.black.opacity(0.15) }
+
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark")
                 .font(.system(size: 8, weight: .bold))
                 .foregroundStyle(Color(nsColor: .labelColor))
                 .frame(width: 18, height: 18)
-                .background(Circle().fill(colorScheme == .dark ? Color(white: 0.14).opacity(0.95) : Color.white))
-                .overlay(Circle().strokeBorder(colorScheme == .dark ? Color.white.opacity(0.2) : Color.black.opacity(0.15),
-                                               lineWidth: 0.5))
+                .background(Circle().fill(fill))
+                .overlay(Circle().strokeBorder(rim, lineWidth: 0.5))
                 .shadow(color: .black.opacity(0.25), radius: 1.5, y: 1)
                 .contentShape(Circle())
         }
