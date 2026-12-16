@@ -105,8 +105,16 @@ public final class AgentController: ActionExecutorDelegate {
     /// How long a steer waits for the interrupted turn's `result` before it is sent anyway.
     var steerResultTimeout: Duration = .milliseconds(1500)
     /// How long a `done` check waits for the screen to show the last command's effect, and how often it looks.
+    /// Both count from the end of the batch, first look (`settleDelayMs`) included: the check is the settle.
     var doneCheckTimeout: Duration = .milliseconds(1500)
     var doneCheckInterval: Duration = .milliseconds(150)
+    /// When the first look after a batch still shows the screen the batch acted on, look again after these
+    /// waits (the last repeats) until it changes, then until two looks match, within the cap (see `SettleTracker`).
+    var settleRechecks: [Duration] = [.milliseconds(150), .milliseconds(250), .milliseconds(500)]
+    var settleQuiet: Duration = .milliseconds(100)
+    var settleCap: Duration = .milliseconds(1000)
+    /// An app being opened or brought to the front can take longer.
+    var settleCapAfterOpen: Duration = .milliseconds(1500)
     static let maxFailedTurns = 3
     /// The bundle id of the app that would get an instant command's keys: nil when unknown or when
     /// Freefall itself is in front, so app-specific shortcuts go to the model. The app sets it.
@@ -562,11 +570,42 @@ public final class AgentController: ActionExecutorDelegate {
         case formatReminder(problems: [String])
     }
 
-    private func observeAndSend(_ outgoing: Outgoing, wantScreenshot: Bool, generation gen: Int) async {
+    /// Observes and sends `outgoing`. With `settle`, a continuation looks again while the screen still
+    /// matches the one its batch acted on (see `SettleTracker`), so a slow app isn't reported as unchanged.
+    private func observeAndSend(_ outgoing: Outgoing, wantScreenshot: Bool, generation gen: Int,
+                                settle: (plan: SettleTracker.Plan, batchEnded: ContinuousClock.Instant)? = nil) async {
         let current = settings()
         let clock = ContinuousClock()
         let started = clock.now
-        let upFront = Self.screenshotUpFront(policy: current.screenshotPolicy, modelAsked: wantScreenshot)
+        guard var observation = await observeOnce(current, modelAsked: wantScreenshot, generation: gen) else { return }
+        var readStarted = started
+        var settleMs: Int?
+        if let settle, case .continuation = outgoing, !pendingBatch.isEmpty {
+            guard let settled = await self.settle(settle.plan, baseline: lastScreenFingerprint, batchEnded: settle.batchEnded,
+                                                  first: (observation, started), generation: gen) else { return }
+            if settled.reads > 1 {
+                observation = settled.observation
+                readStarted = settled.lastReadStarted
+                let wantsShot = Self.screenshotUpFront(policy: current.screenshotPolicy, modelAsked: wantScreenshot)
+                    || (observation.screenRecordingAvailable
+                        && Self.needsScreenshot(policy: current.screenshotPolicy, modelAsked: false, observation: observation,
+                                                sparseThreshold: current.sparseElementThreshold))
+                if wantsShot {
+                    // The looks again skip the screenshot; the screen that goes out gets one under the same policy.
+                    readStarted = clock.now
+                    guard let withScreenshot = await observeOnce(current, modelAsked: wantScreenshot, generation: gen) else { return }
+                    observation = withScreenshot
+                }
+                settleMs = Self.milliseconds(started.duration(to: readStarted))
+            }
+        }
+        let perceptionMs = Self.milliseconds(readStarted.duration(to: clock.now))
+        send(outgoing, observation: observation, perceptionMs: perceptionMs, settleMs: settleMs)
+    }
+
+    /// One observation under the screenshot policy. nil when a stop or steer abandoned the task meanwhile.
+    private func observeOnce(_ current: AgentSettings, modelAsked: Bool, generation gen: Int) async -> ScreenObservation? {
+        let upFront = Self.screenshotUpFront(policy: current.screenshotPolicy, modelAsked: modelAsked)
         var observation: ScreenObservation
         if upFront || current.screenshotPolicy == .never {
             observation = await perception.observe(includeScreenshot: upFront)
@@ -580,13 +619,58 @@ public final class AgentController: ActionExecutorDelegate {
                                                 sparseThreshold: threshold)
             })
         }
-        guard gen == generation else { return }
+        guard gen == generation else { return nil }
         if current.screenshotPolicy == .never { observation.screenshotJPEG = nil }
-        let perceptionMs = Self.milliseconds(started.duration(to: clock.now))
-        send(outgoing, observation: observation, perceptionMs: perceptionMs)
+        return observation
     }
 
-    private func send(_ outgoing: Outgoing, observation: ScreenObservation, perceptionMs: Int) {
+    private struct Settled {
+        var observation: ScreenObservation
+        var reads: Int
+        var lastReadStarted: ContinuousClock.Instant
+    }
+
+    /// Looks at the screen on `plan`'s schedule until it shows the batch's effect (or `goal` is met) or the
+    /// plan runs out; the continuation and the done check share it. Looks after `first` carry no
+    /// screenshot. nil when a stop or steer abandoned the task meanwhile.
+    private func settle(_ plan: SettleTracker.Plan, baseline: Int?, batchEnded: ContinuousClock.Instant,
+                        first: (observation: ScreenObservation, started: ContinuousClock.Instant)?, generation gen: Int,
+                        goal: ((ScreenObservation) -> Bool)? = nil) async -> Settled? {
+        let clock = ContinuousClock()
+        var tracker = SettleTracker(baseline: baseline, plan: plan)
+        var observation: ScreenObservation
+        var started: ContinuousClock.Instant
+        if let first {
+            (observation, started) = first
+        } else {
+            started = clock.now
+            observation = await perception.observe(includeScreenshot: false)
+            guard gen == generation else { return nil }
+        }
+        while true {
+            let step = tracker.record(fingerprint: ScreenFingerprint.of(observation), at: batchEnded.duration(to: clock.now),
+                                      goalMet: goal?(observation))
+            switch step {
+            case .finish:
+                return Settled(observation: observation, reads: tracker.reads, lastReadStarted: started)
+            case let .wait(pause):
+                try? await Task.sleep(for: pause)
+                guard gen == generation else { return nil }
+                started = clock.now
+                observation = await perception.observe(includeScreenshot: false)
+                guard gen == generation else { return nil }
+            }
+        }
+    }
+
+    /// How a continuation settles after `batch` (see `SettleTracker`).
+    private func continuationSettlePlan(after batch: [Action]) -> SettleTracker.Plan {
+        let opensApp = batch.contains { if case .open = $0 { return true } else { return false } }
+        return SettleTracker.Plan(recheckWaits: settleRechecks, quiet: settleQuiet,
+                                  cap: opensApp ? settleCapAfterOpen : settleCap)
+    }
+
+    private func send(_ outgoing: Outgoing, observation: ScreenObservation, perceptionMs: Int, settleMs: Int? = nil) {
         let text: String
         switch outgoing {
         case .task:
@@ -630,7 +714,7 @@ public final class AgentController: ActionExecutorDelegate {
         case .continuation, .formatReminder: break
         }
         parser.reset()
-        turn = TurnState(sentAt: ContinuousClock.now, perceptionMs: perceptionMs)
+        turn = TurnState(sentAt: ContinuousClock.now, perceptionMs: perceptionMs, settleMs: settleMs)
         batchFailure = nil // `takeFeedback()` above also ended the executor's dropping.
         outstandingTurns += 1
         conversationTurns += 1
@@ -667,6 +751,8 @@ public final class AgentController: ActionExecutorDelegate {
     private struct TurnState {
         var sentAt: ContinuousClock.Instant?
         var perceptionMs: Int?
+        /// Time spent looking again after the first look, until the screen showed the last batch's effect.
+        var settleMs: Int?
         var firstTokenMs: Int?
         var firstActionMs: Int?
         /// Text deltas arrived for the current message (so its full `assistant` copy must not run again).
@@ -853,7 +939,7 @@ public final class AgentController: ActionExecutorDelegate {
 
         let metrics = TurnMetrics(firstTokenMs: finished.firstTokenMs, firstActionMs: finished.firstActionMs,
                                   turnMs: Self.elapsedMilliseconds(since: finished.sentAt),
-                                  perceptionMs: finished.perceptionMs)
+                                  perceptionMs: finished.perceptionMs, settleMs: finished.settleMs)
         lastMetrics = metrics
         ui.agentMetrics(metrics)
 
@@ -912,14 +998,19 @@ public final class AgentController: ActionExecutorDelegate {
             outgoing = .continuation(extraFeedback: problems)
         }
         pendingBatch = finished.uiActions
-        let settleMs = finished.sawUIAction ? max(0, current.settleDelayMs) : 0
+        let batchEnded = ContinuousClock.now
+        let firstLookMs = finished.sawUIAction ? max(0, current.settleDelayMs) : 0
+        // Look again while the screen looks unchanged, unless nothing in the batch would show or a command
+        // failed (the model hears about that anyway).
+        let settle = !onlyInvalid && failure == nil && SettleTracker.expectsVisibleChange(finished.uiActions)
+            ? (plan: continuationSettlePlan(after: finished.uiActions), batchEnded: batchEnded) : nil
         Task { [weak self] in
-            if settleMs > 0 {
+            if firstLookMs > 0 {
                 // Let the UI catch up before looking; a stop or steer abandons this via the generation.
-                try? await Task.sleep(for: .milliseconds(settleMs))
+                try? await Task.sleep(for: .milliseconds(firstLookMs))
             }
             guard let self, gen == self.generation else { return }
-            await self.observeAndSend(outgoing, wantScreenshot: finished.wantScreenshot, generation: gen)
+            await self.observeAndSend(outgoing, wantScreenshot: finished.wantScreenshot, generation: gen, settle: settle)
         }
     }
 
@@ -943,18 +1034,27 @@ public final class AgentController: ActionExecutorDelegate {
     // MARK: Checking done
 
     /// A `done` after a click, Return or app `open`: look until the screen shows the effect (or a short
-    /// timeout), then finish, or tell the model once why the done was not accepted.
+    /// timeout), then finish, or tell the model once why the done was not accepted. This is the turn's
+    /// only settle: the first look comes `settleDelayMs` after the batch, and the timeout counts from there too.
     private func verifyDone(_ finished: TurnState, generation gen: Int) {
         let current = settings()
         let before = lastScreenFingerprint
-        let settleMs = max(0, current.settleDelayMs)
+        let batchEnded = ContinuousClock.now
+        let firstLookMs = max(0, current.settleDelayMs)
+        let lastUIAction = finished.uiActions.last
+        let openedApp = finished.openedApp
+        let threshold = current.sparseElementThreshold
+        let plan = SettleTracker.Plan(recheckWaits: [doneCheckInterval], quiet: nil, cap: doneCheckTimeout)
+        func refusal(_ observation: ScreenObservation) -> String? {
+            DoneCheck.refusal(lastUIAction: lastUIAction, before: before, after: observation, openedApp: openedApp,
+                              sparseThreshold: threshold)
+        }
         Task { [weak self] in
-            if settleMs > 0 { try? await Task.sleep(for: .milliseconds(settleMs)) }
+            if firstLookMs > 0 { try? await Task.sleep(for: .milliseconds(firstLookMs)) }
             guard let self, gen == self.generation else { return }
-            guard let check = await self.pollForDone(lastUIAction: finished.uiActions.last, openedApp: finished.openedApp,
-                                                     before: before, sparseThreshold: current.sparseElementThreshold,
-                                                     generation: gen) else { return }
-            guard let refusal = check.refusal else {
+            guard let check = await self.settle(plan, baseline: before, batchEnded: batchEnded, first: nil, generation: gen,
+                                                goal: { refusal($0) == nil }) else { return }
+            guard let refusal = refusal(check.observation) else {
                 self.finishTask()
                 return
             }
@@ -975,28 +1075,9 @@ public final class AgentController: ActionExecutorDelegate {
                 // The check looked without a screenshot; this message should carry one.
                 await self.observeAndSend(outgoing, wantScreenshot: false, generation: gen)
             } else {
-                self.send(outgoing, observation: check.observation, perceptionMs: check.milliseconds)
+                let readMs = Self.milliseconds(check.lastReadStarted.duration(to: ContinuousClock.now))
+                self.send(outgoing, observation: check.observation, perceptionMs: readMs)
             }
-        }
-    }
-
-    /// Observes until `DoneCheck` has no objection or `doneCheckTimeout` passed. nil when a stop or steer
-    /// abandoned the task meanwhile.
-    private func pollForDone(lastUIAction: Action?, openedApp: String?, before: Int?, sparseThreshold: Int,
-                             generation gen: Int) async -> (observation: ScreenObservation, refusal: String?, milliseconds: Int)? {
-        let clock = ContinuousClock()
-        let started = clock.now
-        while true {
-            let observation = await perception.observe(includeScreenshot: false)
-            guard gen == generation else { return nil }
-            let refusal = DoneCheck.refusal(lastUIAction: lastUIAction, before: before, after: observation,
-                                            openedApp: openedApp, sparseThreshold: sparseThreshold)
-            let elapsed = started.duration(to: clock.now)
-            if refusal == nil || elapsed >= doneCheckTimeout {
-                return (observation, refusal, Self.milliseconds(elapsed))
-            }
-            try? await Task.sleep(for: doneCheckInterval)
-            guard gen == generation else { return nil }
         }
     }
 
