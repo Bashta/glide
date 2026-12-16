@@ -1,18 +1,18 @@
 # Changelog
 
-All notable changes to Freefall are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+All notable changes to Glide are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
 ### Added
 
-- OpenCode provider: free models such as DeepSeek V4.1 Flash with no API key, through a local `opencode serve` process with an isolated agent: its one tool, `read`, must ask, and Freefall rejects every request (OpenCode's free models refuse requests that offer no tools). Signed-in OpenCode providers (`github-copilot/<model>`) work too.
+- OpenCode provider: free models such as DeepSeek V4.1 Flash with no API key, through a local `opencode serve` process with an isolated agent: its one tool, `read`, must ask, and Glide rejects every request (OpenCode's free models refuse requests that offer no tools). Signed-in OpenCode providers (`github-copilot/<model>`) work too.
 - Commands written as DeepSeek tool-call markup are read and run.
 - Instant commands: "open Safari", "go to github.com", "new tab", "scroll down" and similar requests run without a model call (Settings > Run simple requests instantly).
 - App notes: tips for common apps in what the model sees, plus your own in `AppNotes.json`.
 - Progress checks: the model is told when its commands changed nothing, and a task that repeats the same commands without effect stops.
 - Settings has a Done button, and Escape closes it.
-- A redesigned command bar. At rest it is a small "Ask Freefall" capsule at the top of the screen with a microphone button; it grows downward for typing, voice, work in progress, steering, confirmations, errors and the conversation. It follows the system's light or dark appearance and respects Reduce Motion.
+- A redesigned command bar. At rest it is a small "Ask Glide" capsule at the top of the screen with a microphone button; it grows downward for typing, voice, work in progress, steering, confirmations, errors and the conversation. It follows the system's light or dark appearance and respects Reduce Motion.
 - The bar can be dragged to the left, center or right of the top of the screen, and remembers where it was put.
 - A red Stop button and the elapsed time while a task runs. The first Escape in the bar shows "Esc again to stop".
 - A Stop Task item in the menu-bar menu, and a menu-bar icon that changes to a pointer with motion lines while a task runs.
@@ -23,13 +23,14 @@ All notable changes to Freefall are listed here. The format follows [Keep a Chan
 - Resting the pointer on a drawing shows an X that removes it. The agent's own clicks never do.
 - The done check: a `done` after a click, Return or app launch is accepted only when the screen shows a change within about 1.5 seconds (and the opened app is in front). Screens with too few accessible elements to compare are not checked. The model is told once; a second refusal ends the task with "I'm not certain the last step worked."
 - Sheets, dialogs, popovers and menus are recognized as layers: their controls are listed first and tagged `(in sheet)` and the like, and the screen shows the sheet's or dialog's text.
-- Right before Return or Space, Freefall checks what the key would press in the live app and asks first if that is a Send or Delete-style button.
+- Right before Return or Space, Glide checks what the key would press in the live app and asks first if that is a Send or Delete-style button.
 - Retries for transient provider failures (dropped connections, HTTP 500, 502, 503, 504 and 529, overload errors, cut-off streams, and 429 when the provider asks for a wait of 3 seconds or less): up to two within 6 seconds, only before any text has arrived.
 - "page up", "page down", and "again" or "more" after an instant scroll, as instant commands.
-- `--panel-snapshot` renders every command bar state in light and dark appearance. A new `FreefallUITests` test target covers the bar's logic.
+- `--panel-snapshot` renders every command bar state in light and dark appearance. A new `GlideUITests` test target covers the bar's logic.
 
 ### Changed
 
+- Renamed Freefall to Glide. The app is now `Glide.app` with bundle id `app.glide.mac`, the Swift targets are `Glide` and `GlideCore`, the repository is `kendrekaran/glide`, and the debug key variables are `GLIDE_<PRESET>_API_KEY`. macOS treats it as a new app, so Screen Recording, Accessibility, Microphone and Speech Recognition have to be granted again (and the old Freefall entries can be removed in System Settings). At first launch Glide copies your settings (from `app.freefall.mac`), your API keys (from the Keychain service `app.freefall.mac` to `app.glide.mac`, which may ask once for Keychain access) and `~/Library/Application Support/Freefall` (moved to `Glide`). Nothing already set under the new name is overwritten, and the old settings and Keychain items are left in place.
 - The risk gate also asks before OK or Yes in a warning dialog, Return or Space on a focused Send or Delete button, dragging onto the Trash, and typing destructive shell commands.
 - Before a click, the target is checked again: a changed role, a label that became risky, or a covering window or dialog cancels the click.
 - A failed command drops the rest of its batch, including lines still streaming, and the next screen lists what was skipped. A `done` in that turn is refused, and a task stops after three failing turns in a row that make no progress.
@@ -80,6 +81,6 @@ First public release.
 - API keys stored in the macOS Keychain, never logged.
 - Thinking turned off where providers allow it, with an automatic fallback for models that reject the setting.
 - Safety layers: model-written `confirm`, a model-independent risk gate for send, buy and delete actions, approval for password fields and guarded shortcuts, password fields never read, and on-screen text treated as data.
-- Debug modes: `--bench`, `--dry-run`, `--run-task` (one real task with confirmations declined and a 120 s timeout), `--list-models`, `--dump-screen`, `--panel-snapshot` and `--version`, with `--model <id>` and `--base-url <url>` options and `FREEFALL_<PRESET>_API_KEY` key overrides.
+- Debug modes: `--bench`, `--dry-run`, `--run-task` (one real task with confirmations declined and a 120 s timeout), `--list-models`, `--dump-screen`, `--panel-snapshot` and `--version`, with `--model <id>` and `--base-url <url>` options and `GLIDE_<PRESET>_API_KEY` key overrides.
 - Unit tests for the core logic, with a stub HTTP server and a fake Claude Code CLI, so tests need no network or keys.
 - Build and signing scripts, CI, and project documentation.

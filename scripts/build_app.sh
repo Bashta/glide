@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds Freefall in release mode and assembles a signed app bundle at build/Freefall.app.
+# Builds Glide in release mode and assembles a signed app bundle at build/Glide.app.
 #
-#   scripts/build_app.sh             build and sign build/Freefall.app
+#   scripts/build_app.sh             build and sign build/Glide.app
 #   scripts/build_app.sh --install   also copy the app to ~/Applications
 #
 # Signing: set CODESIGN_IDENTITY to choose an identity. Otherwise the first valid
@@ -12,8 +12,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-APP_NAME="Freefall"
-BUNDLE_ID="app.freefall.mac"
+APP_NAME="Glide"
+BUNDLE_ID="app.glide.mac"
 VERSION="0.1.0"
 BUILD_NUMBER="1"
 
@@ -60,7 +60,7 @@ fi
 
 if [[ ! -f "$ICON_CACHE" ]]; then
     echo "==> Drawing app icon"
-    icon_tmp="$(mktemp -d "${TMPDIR:-/tmp}/freefall-icon.XXXXXX")"
+    icon_tmp="$(mktemp -d "${TMPDIR:-/tmp}/glide-icon.XXXXXX")"
     trap 'rm -rf "$icon_tmp"' EXIT
     swift "$SCRIPT_DIR/make_icon.swift" "$icon_tmp/AppIcon.iconset"
     mkdir -p "$(dirname "$ICON_CACHE")"
@@ -110,9 +110,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Freefall listens to your voice instructions when you turn on the microphone.</string>
+    <string>Glide listens to your voice instructions when you turn on the microphone.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Freefall turns your speech into text on your Mac.</string>
+    <string>Glide turns your speech into text on your Mac.</string>
 </dict>
 </plist>
 PLIST
@@ -163,4 +163,4 @@ echo
 echo "Built $final_app"
 echo "Run it with:"
 echo "  open \"$final_app\""
-echo "Freefall has no Dock icon. Press Control-Option-Space (the default shortcut) to show the command bar."
+echo "Glide has no Dock icon. Press Control-Option-Space (the default shortcut) to show the command bar."

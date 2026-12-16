@@ -2,22 +2,22 @@
 import PackageDescription
 
 let package = Package(
-    name: "Freefall",
+    name: "Glide",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "Freefall", targets: ["Freefall"]),
+        .executable(name: "Glide", targets: ["Glide"]),
     ],
     targets: [
         // Pure logic: action language, Claude stream protocol, prompt, agent loop. No AppKit.
         .target(
-            name: "FreefallCore",
-            path: "Sources/FreefallCore"
+            name: "GlideCore",
+            path: "Sources/GlideCore"
         ),
         // The macOS app: perception (AX + ScreenCaptureKit), actuation (CGEvent), overlay, panel, voice.
         .executableTarget(
-            name: "Freefall",
-            dependencies: ["FreefallCore"],
-            path: "Sources/Freefall",
+            name: "Glide",
+            dependencies: ["GlideCore"],
+            path: "Sources/Glide",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
@@ -29,16 +29,16 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "FreefallCoreTests",
-            dependencies: ["FreefallCore"],
-            path: "Tests/FreefallCoreTests",
+            name: "GlideCoreTests",
+            dependencies: ["GlideCore"],
+            path: "Tests/GlideCoreTests",
             exclude: ["Fixtures"]
         ),
         // Pure command-bar logic in the app target (anchors, surfaces, timing).
         .testTarget(
-            name: "FreefallUITests",
-            dependencies: ["Freefall"],
-            path: "Tests/FreefallUITests"
+            name: "GlideUITests",
+            dependencies: ["Glide"],
+            path: "Tests/GlideUITests"
         ),
     ]
 )

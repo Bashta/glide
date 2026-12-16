@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Builds Freefall, quits any running copy, and opens the new build.
+# Builds Glide, quits any running copy, and opens the new build.
 #
-#   scripts/run.sh             build and open build/Freefall.app
+#   scripts/run.sh             build and open build/Glide.app
 #   scripts/run.sh --install   install to ~/Applications and open that copy
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_NAME="Freefall"
+APP_NAME="Glide"
 
 "$SCRIPT_DIR/build_app.sh" "$@"
 

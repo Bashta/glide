@@ -1,5 +1,5 @@
 #!/usr/bin/env swift
-// Draws the Freefall app icon into an .iconset folder.
+// Draws the Glide app icon into an .iconset folder.
 //
 //   swift scripts/make_icon.swift <output.iconset>
 //   iconutil -c icns <output.iconset> -o AppIcon.icns

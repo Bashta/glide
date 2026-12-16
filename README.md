@@ -1,12 +1,12 @@
-# Freefall
+# Glide
 
-Freefall is an open-source macOS menu-bar app that lets an AI model operate your Mac in real time. You tell it what you want, by typing or by talking, and it clicks, types and scrolls for you while you watch. You can change your mind halfway through, grab the mouse to pause it, or ask it to point something out on screen instead of doing it.
+Glide is an open-source macOS menu-bar app that lets an AI model operate your Mac in real time. You tell it what you want, by typing or by talking, and it clicks, types and scrolls for you while you watch. You can change your mind halfway through, grab the mouse to pause it, or ask it to point something out on screen instead of doing it.
 
-You choose the model. Freefall works with your Claude subscription through the local Claude Code CLI, with OpenCode's free models (no key at all), with an API key from DeepSeek, Kimi (Moonshot), MiniMax, OpenRouter, Anthropic, OpenAI, Google Gemini or Groq, with any Anthropic- or OpenAI-compatible endpoint, or fully offline with Ollama or LM Studio.
+You choose the model. Glide works with your Claude subscription through the local Claude Code CLI, with OpenCode's free models (no key at all), with an API key from DeepSeek, Kimi (Moonshot), MiniMax, OpenRouter, Anthropic, OpenAI, Google Gemini or Groq, with any Anthropic- or OpenAI-compatible endpoint, or fully offline with Ollama or LM Studio.
 
-There is no Freefall server and no Freefall account. Your instructions and what Freefall reads from the screen go straight from your Mac to the provider you picked, or nowhere at all if you run a local model.
+There is no Glide server and no Glide account. Your instructions and what Glide reads from the screen go straight from your Mac to the provider you picked, or nowhere at all if you run a local model.
 
-Freefall was inspired by OpenAI's Skydive and covers the same ground: voice or text in, actions out, drawings on screen, and the ability to interrupt and steer at any moment. It is not affiliated with OpenAI, Anthropic or any model provider.
+Glide was inspired by OpenAI's Skydive and covers the same ground: voice or text in, actions out, drawings on screen, and the ability to interrupt and steer at any moment. It is not affiliated with OpenAI, Anthropic or any model provider.
 
 - [Using it](#using-it)
 - [Quick start](#quick-start)
@@ -29,28 +29,28 @@ Freefall was inspired by OpenAI's Skydive and covers the same ground: voice or t
    - "Open a new Safari tab and go to apple.com"
    - "Reply to Sam's last message in Messages saying I'll be ten minutes late"
    - "Turn on Do Not Disturb"
-3. Freefall starts acting as soon as the first command arrives. The command bar shows what it is doing ("Click “Send”") and how long the task has run, and an orange cursor badge follows the pointer it moves.
+3. Glide starts acting as soon as the first command arrives. The command bar shows what it is doing ("Click “Send”") and how long the task has run, and an orange cursor badge follows the pointer it moves.
 
 While it works:
 
 - **Steer.** Type or say a new instruction at any time. It goes to the model right away, the model follows the newest instruction, and it shows in the bar's conversation.
 - **Stop.** Click the red Stop button in the command bar, press Escape twice, or choose Stop Task from the menu-bar icon.
-- **Take over.** Move the mouse, click or type in another app and Freefall pauses. Leave the mouse alone for a moment and it carries on. (You can turn this off in Settings.)
-- **Confirm.** Before anything that is hard to undo or that other people will see, such as sending a message, posting, submitting a form, buying something or deleting files, Freefall stops and asks you to approve the exact step.
+- **Take over.** Move the mouse, click or type in another app and Glide pauses. Leave the mouse alone for a moment and it carries on. (You can turn this off in Settings.)
+- **Confirm.** Before anything that is hard to undo or that other people will see, such as sending a message, posting, submitting a form, buying something or deleting files, Glide stops and asks you to approve the exact step.
 - **Ask "show me".** Questions like "where do I turn on dark mode?" get a short answer and a drawing on screen (a circle, an arrow, a box or a note) instead of clicks. Rest the pointer on a drawing and an X appears to remove it.
 
-When you talk, every short pause sends what you have said so far. Freefall can start on "open Mail" while you are still saying "and write to Sam".
+When you talk, every short pause sends what you have said so far. Glide can start on "open Mail" while you are still saying "and write to Sam".
 
 The model menu in the command bar switches models between tasks, so you can keep a fast model as the default and move to a stronger one for a hard task.
 
 ### The command bar
 
-At rest the bar is a small capsule at the top of the screen that reads "Ask Freefall", with a microphone button. Click it or press the shortcut to type. It grows downward while you type, talk, or while a task runs, and shrinks back afterwards. It uses the system's light or dark appearance, and with Reduce Motion on it fades instead of springing.
+At rest the bar is a small capsule at the top of the screen that reads "Ask Glide", with a microphone button. Click it or press the shortcut to type. It grows downward while you type, talk, or while a task runs, and shrinks back afterwards. It uses the system's light or dark appearance, and with Reduce Motion on it fades instead of springing.
 
 - **Position.** Drag the bar to the left, center or right of the top of the screen; it snaps to the nearest of the three and remembers it. It opens on the display with the pointer and moves back into place when displays are added, removed or rearranged.
 - **Voice.** While you talk, a waveform shows the microphone level and your words appear as they are recognized. When a pause sends them, they stay dimmed in the bar until the task picks them up (for at most 3 seconds). Words sent while a task runs join the conversation as a steer.
 - **Working.** The bar shows the current step, the elapsed time and a Stop button. Click the bar or press the shortcut to get a field ("Add to the task…") for steering; your steers appear in the conversation with the model's replies.
-- **Confirmations.** The question appears as a card with Cancel and Continue. Freefall never takes the keyboard to ask, so a Return you meant for another app can't approve it. Click Continue, or focus the bar and press Return on the empty field (a Return that arrives in the first 0.4 seconds is ignored). Typing something else in the field declines and sends your words as a new instruction instead. Escape declines.
+- **Confirmations.** The question appears as a card with Cancel and Continue. Glide never takes the keyboard to ask, so a Return you meant for another app can't approve it. Click Continue, or focus the bar and press Return on the empty field (a Return that arrives in the first 0.4 seconds is ignored). Typing something else in the field declines and sends your words as a new instruction instead. Escape declines.
 - **Errors.** An error that ended a task shows in full, with Try Again (which repeats your original instruction, without later steers) and Settings….
 - **Finished.** "Done" or "Stopped" stays with the final reply for a reading time based on its length (8 to 30 seconds, paused while the pointer is on the bar or the bar has the keyboard), then the bar returns to rest.
 - **Minimize.** Rest the pointer on the bar and an X replaces its icon. Clicking it hides the bar; a running task keeps going, and the menu-bar icon changes to a pointer with motion lines until it ends. A minimized bar comes back by itself only to ask for a confirmation, to show an error that ended the task, or to show the final reply. When it came back for an error or the final reply, it hides again once that collapses, unless you use it; after a confirmation it stays.
@@ -76,26 +76,26 @@ At rest the bar is a small capsule at the top of the screen that reads "Ask Free
 ### Build and open
 
 ```sh
-git clone https://github.com/kendrekaran/freefall.git Freefall
-cd Freefall
-scripts/build_app.sh            # builds and signs build/Freefall.app
-open build/Freefall.app
+git clone https://github.com/kendrekaran/glide.git Glide
+cd Glide
+scripts/build_app.sh            # builds and signs build/Glide.app
+open build/Glide.app
 ```
 
 Other options:
 
 ```sh
-scripts/run.sh                  # build, quit any running Freefall, then open the new build
+scripts/run.sh                  # build, quit any running Glide, then open the new build
 scripts/build_app.sh --install  # also copy the app to ~/Applications
 ```
 
 The build script signs the app with the identity in `CODESIGN_IDENTITY` if you set it, otherwise with the first valid "Apple Development" or "Developer ID Application" certificate in your keychain. If it finds neither, it signs ad hoc and prints a warning: macOS ties privacy permissions to the code signature, so an ad hoc build asks for its permissions again after every rebuild. A free Apple Development certificate (Xcode > Settings > Accounts) avoids that.
 
-Freefall has no Dock icon. It lives in the menu bar; use the shortcut or the menu-bar icon to open it.
+Glide has no Dock icon. It lives in the menu bar; use the shortcut or the menu-bar icon to open it.
 
 ### Grant permissions
 
-The first launch opens a short setup window. macOS asks for each permission the first time Freefall needs it, and you can review them later in System Settings > Privacy & Security.
+The first launch opens a short setup window. macOS asks for each permission the first time Glide needs it, and you can review them later in System Settings > Privacy & Security.
 
 | Permission | Required | Why |
 | --- | --- | --- |
@@ -112,8 +112,8 @@ Open Settings from the menu-bar icon. Under **AI provider**, pick one, paste its
 
 | Provider | How to get access | Default model | Notes |
 | --- | --- | --- | --- |
-| Claude Code | Install Claude Code, run `claude` in Terminal once and sign in | Claude Haiku 5.5 | Uses your Claude Pro or Max subscription through the local CLI. No API key in Freefall. |
-| OpenCode (free models) | Install [OpenCode](https://opencode.ai/download) | `deepseek-v4.1-flash-free` | No key. Freefall runs `opencode serve` on this Mac and uses OpenCode's free models, which are rate-limited. Models you've signed in to with `opencode auth login` (for example `github-copilot/<model>`) work too. Steps take about 0.7 to 2 s once warm. |
+| Claude Code | Install Claude Code, run `claude` in Terminal once and sign in | Claude Haiku 5.5 | Uses your Claude Pro or Max subscription through the local CLI. No API key in Glide. |
+| OpenCode (free models) | Install [OpenCode](https://opencode.ai/download) | `deepseek-v4.1-flash-free` | No key. Glide runs `opencode serve` on this Mac and uses OpenCode's free models, which are rate-limited. Models you've signed in to with `opencode auth login` (for example `github-copilot/<model>`) work too. Steps take about 0.7 to 2 s once warm. |
 | MiniMax | [platform.minimax.io](https://platform.minimax.io) | `DeepSeek-Flash` | DeepSeek Flash on MiniMax is the fastest setup we have measured: about 0.8 to 1.3 s from instruction to first action. |
 | DeepSeek | [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) | `deepseek-flash` | Direct from DeepSeek. DeepSeek models are text only: they work from the element list, without screenshots. |
 | Kimi (Moonshot) | [platform.moonshot.ai/console/api-keys](https://platform.moonshot.ai/console/api-keys) | `kimi-k2.7-code-highspeed` | Mainland China keys: use "Other Anthropic-compatible API" with `https://api.moonshot.cn/anthropic`. |
@@ -133,7 +133,7 @@ Which one to pick:
 
 - **Fastest:** MiniMax with `DeepSeek-Flash`. DeepSeek directly and Groq are also quick, but their models there are text only, so they can't fall back to screenshots in apps with poor accessibility support.
 - **Already pay for Claude:** Claude Code. Nothing to set up beyond signing in to the CLI.
-- **Free, no key:** OpenCode. Install it and pick it in Settings. The free models are rate-limited; when OpenCode reports a limit, Freefall says so instead of waiting.
+- **Free, no key:** OpenCode. Install it and pick it in Settings. The free models are rate-limited; when OpenCode reports a limit, Glide says so instead of waiting.
 - **Private:** Ollama or LM Studio. Nothing leaves the Mac. Expect several seconds per step unless you have a fast Mac and a small model.
 - **Many models, one bill:** OpenRouter.
 
@@ -141,18 +141,18 @@ Base URLs, auth headers, China endpoints, custom servers and how to add a new pr
 
 ## Latency
 
-Speed is the main design goal. Most of the time goes into the model round trip, so Freefall tries to start that round trip sooner, make it shorter and need fewer of them. In practice:
+Speed is the main design goal. Most of the time goes into the model round trip, so Glide tries to start that round trip sooner, make it shorter and need fewer of them. In practice:
 
 - With DeepSeek Flash on MiniMax, the first action usually happens 0.8 to 1.3 seconds after you press Return, when the app exposes its controls as text. A turn that has to include a screenshot takes about 1 to 4 seconds, because the provider has to read the image.
 - Claude Haiku 5.5 through Claude Code is also quick once its process is warm. Run `--bench` to compare it with an API model on your own connection.
 - Larger models (Claude Opus, Kimi K3, GPT-class reasoning models) are smarter and noticeably slower per step.
 - Local models depend on your hardware and the model size. Expect seconds rather than fractions of a second per step with mid-sized models. For example, a 27B Qwen model on Ollama took about 28 seconds for its first step (loading the model) and then about 4.5 seconds per step on an Apple Silicon Mac.
 
-Freefall turns off "thinking" where the provider allows it, because thinking adds seconds before the first command. For providers that take a reasoning-effort setting instead, it asks for the lowest level; if the model rejects that level, Freefall tries the next one up (none, then minimal, then low) before leaving the setting out, so a model that always thinks does so at its lowest level instead of its slow default. The level a model settles on is remembered across launches, so the rejected requests are paid once. For Gemini models that only work with thinking on (Gemini 4 and Gemini 3 Flash), Freefall starts at the lowest level they accept, so the first request isn't rejected.
+Glide turns off "thinking" where the provider allows it, because thinking adds seconds before the first command. For providers that take a reasoning-effort setting instead, it asks for the lowest level; if the model rejects that level, Glide tries the next one up (none, then minimal, then low) before leaving the setting out, so a model that always thinks does so at its lowest level instead of its slow default. The level a model settles on is remembered across launches, so the rejected requests are paid once. For Gemini models that only work with thinking on (Gemini 4 and Gemini 3 Flash), Glide starts at the lowest level they accept, so the first request isn't rejected.
 
 A request that fails for a passing reason (a dropped connection, a 500, 502, 503, 504 or 529, an overloaded server, a reply cut off before any text arrived) is sent again up to twice within 6 seconds, so a brief provider hiccup costs a moment instead of ending the task. Once any text has arrived nothing is resent, because a command from it may already have run.
 
-After a batch, Freefall looks at the screen a short moment later (120 ms by default), so a fast app costs nothing extra. If that look still shows the screen the batch acted on, it looks again (after 150, 250 and 500 ms, for at most 1 second, or 1.5 seconds after opening an app) until the change shows, so a slow app isn't reported to the model as unchanged. A `done` after a click, Return or app launch is checked on the same looks. On screens with few accessible elements, the element list and the screenshot come from one pass instead of two.
+After a batch, Glide looks at the screen a short moment later (120 ms by default), so a fast app costs nothing extra. If that look still shows the screen the batch acted on, it looks again (after 150, 250 and 500 ms, for at most 1 second, or 1.5 seconds after opening an app) until the change shows, so a slow app isn't reported to the model as unchanged. A `done` after a click, Return or app launch is checked on the same looks. On screens with few accessible elements, the element list and the screenshot come from one pass instead of two.
 
 You can measure your own setup with `--bench` (see [Development](#development)). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains where the time goes.
 
@@ -195,18 +195,18 @@ Drawings accept a color name or hex value at the end: `circle #4 "here" red`.
 - **Screenshots**: Auto (when the element list isn't enough, or the model asks), Always or Never, and the screenshot width (1024, 1280 or 1568 pixels).
 - **Max steps per task**: a safety limit on how many rounds one task may take (40 by default).
 - **Custom instructions**: preferences added to the system prompt, such as "I use Arc, not Safari".
-- **Claude Code CLI > CLI path** (shown while Claude Code is the selected provider): leave empty to detect it automatically. Freefall looks in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` and your `PATH`.
+- **Claude Code CLI > CLI path** (shown while Claude Code is the selected provider): leave empty to detect it automatically. Glide looks in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` and your `PATH`.
 - **Voice**: recognition language (empty means the system language) and the pause length that sends your words (0.7 s by default).
 - **Speak replies**: read the model's messages aloud.
 - **Shortcut**: ⌃⌥Space, ⌃Space, ⌥Space or ⇧⌘Space.
 - **Keep drawings**: leave drawings on screen after a task ends, until the next task or `clear`.
 - **Pause when I use the mouse or keyboard**: on by default.
 - **Run simple requests instantly**: "open Safari", "go to github.com", "new tab", "undo", "scroll down", "page down" and similar requests run at once, without asking the model; "again" or "more" shortly after an instant scroll repeats it. Shortcuts that mean different things in different apps only run instantly where they mean what you asked: "reload", "go back" and "go forward" in browsers, tab shortcuts in browsers, Finder and the terminals. Anything else, anything longer, or an `open` that fails, goes to the model as usual. On by default.
-- **App notes**: short tips about common apps (⌘L in browsers, ⇧⌘G in Finder, Return sends in Slack) are added to what the model sees. Add your own, or hide a built-in one with an empty string, in `~/Library/Application Support/Freefall/AppNotes.json`, keyed by bundle id: `{"com.apple.Safari": "I keep work tabs pinned on the left"}`. Read at launch.
+- **App notes**: short tips about common apps (⌘L in browsers, ⇧⌘G in Finder, Return sends in Slack) are added to what the model sees. Add your own, or hide a built-in one with an empty string, in `~/Library/Application Support/Glide/AppNotes.json`, keyed by bundle id: `{"com.apple.Safari": "I keep work tabs pinned on the left"}`. Read at launch.
 
 ## Privacy
 
-Freefall has no server. What it sends, and where, depends only on the provider you select.
+Glide has no server. What it sends, and where, depends only on the provider you select.
 
 **What is sent with each step:**
 
@@ -220,33 +220,33 @@ Freefall has no server. What it sends, and where, depends only on the provider y
 | Provider | Receives the data above |
 | --- | --- |
 | Claude Code | Anthropic, through the Claude Code CLI on your Mac. The CLI runs with session persistence off, so it writes no transcript. |
-| OpenCode | The `opencode` server on your Mac (bound to 127.0.0.1, password-protected), which forwards each request to the model's provider: OpenCode's own service for the free models. Freefall starts it without your OpenCode configuration and plugins, and rejects every tool the model asks OpenCode to use, so OpenCode itself never reads your files or runs commands. It also adds its own details to each request: its working-folder path (inside your user folder, so it includes your macOS user name), the platform and date, and the definition of its `read` tool. |
+| OpenCode | The `opencode` server on your Mac (bound to 127.0.0.1, password-protected), which forwards each request to the model's provider: OpenCode's own service for the free models. Glide starts it without your OpenCode configuration and plugins, and rejects every tool the model asks OpenCode to use, so OpenCode itself never reads your files or runs commands. It also adds its own details to each request: its working-folder path (inside your user folder, so it includes your macOS user name), the platform and date, and the definition of its `read` tool. |
 | MiniMax, DeepSeek, Kimi, OpenRouter, Anthropic API, OpenAI, Gemini, Groq | That provider, over HTTPS, directly from your Mac. OpenRouter forwards requests to the model's vendor. Each provider's own data policy applies. |
 | Ollama, LM Studio | Nobody. The server runs on your Mac and the data stays there (unless you point the base URL at another machine). |
 | Custom endpoints | Whatever server you entered. If you change a custom provider's base URL later, the saved key goes to the new server. |
 
 **Speech** is turned into text by macOS, on your Mac when the language model for your language is installed and otherwise by Apple's speech service. Audio is never sent to a model provider.
 
-**API keys** are stored in the macOS login Keychain (service `app.freefall.mac`, one item per provider), are never synced to iCloud, and are never logged or written to disk by Freefall. A key is sent only in requests to its own provider: the preset's fixed host, or, for custom and local providers, the base URL saved in Settings (so changing that URL sends the saved key to the new server). The debug modes' `--base-url` flag is the exception: it sends that provider's key (from the Keychain or the environment) to the URL you pass, so only use it with servers you trust.
+**API keys** are stored in the macOS login Keychain (service `app.glide.mac`, one item per provider), are never synced to iCloud, and are never logged or written to disk by Glide. A key is sent only in requests to its own provider: the preset's fixed host, or, for custom and local providers, the base URL saved in Settings (so changing that URL sends the saved key to the new server). The debug modes' `--base-url` flag is the exception: it sends that provider's key (from the Keychain or the environment) to the URL you pass, so only use it with servers you trust.
 
-**On disk** Freefall stores its settings in UserDefaults and keys in the Keychain. It keeps no transcripts and no screenshots. Usage counts toward your Claude plan or your provider's bill.
+**On disk** Glide stores its settings in UserDefaults and keys in the Keychain. It keeps no transcripts and no screenshots. Usage counts toward your Claude plan or your provider's bill.
 
 ## Security model
 
-Freefall acts with your permissions on your Mac. These layers keep it in check:
+Glide acts with your permissions on your Mac. These layers keep it in check:
 
 - **The model asks first.** The system prompt requires a `confirm` line right before anything irreversible or outward-facing: sending, posting, submitting, buying, deleting, changing account or security settings.
-- **A risk gate that doesn't trust the model.** If the model forgets to confirm, Freefall asks you itself before clicking a Send, Post, Buy, Delete or similar button, before ⌘Return, before ⇧⌘D in Mail, and before Return in a messaging app, where Return sends. In a sheet or dialog, a button is judged against that dialog's own text, so "Yes, delete it" under "Delete 3 items?" asks and Cancel doesn't. Right before an unmodified Return or Space, Freefall reads what the key would actually press (the focused control, or the default button of the sheet or window) and asks if that is a Send or Delete-style button. The gate matches English labels; it backs up the model's `confirm`, it doesn't replace it.
-- **A confirm only covers what it names.** A model-written `confirm` stands in for the gate's question only when it repeats the words of the risky button or step. A `confirm "Open settings?"` followed by a click on "Delete account" still gets Freefall's own question about the deletion.
-- **Password fields.** Their contents are never read or sent. Typing into a password field, or into a field Freefall can't classify, needs your approval for that field; a model `confirm` covers it only when it mentions a password.
-- **Guarded actions.** Shortcuts such as ⌘Q, and opening files or non-web URLs, ask with a prompt written by Freefall, not the model.
+- **A risk gate that doesn't trust the model.** If the model forgets to confirm, Glide asks you itself before clicking a Send, Post, Buy, Delete or similar button, before ⌘Return, before ⇧⌘D in Mail, and before Return in a messaging app, where Return sends. In a sheet or dialog, a button is judged against that dialog's own text, so "Yes, delete it" under "Delete 3 items?" asks and Cancel doesn't. Right before an unmodified Return or Space, Glide reads what the key would actually press (the focused control, or the default button of the sheet or window) and asks if that is a Send or Delete-style button. The gate matches English labels; it backs up the model's `confirm`, it doesn't replace it.
+- **A confirm only covers what it names.** A model-written `confirm` stands in for the gate's question only when it repeats the words of the risky button or step. A `confirm "Open settings?"` followed by a click on "Delete account" still gets Glide's own question about the deletion.
+- **Password fields.** Their contents are never read or sent. Typing into a password field, or into a field Glide can't classify, needs your approval for that field; a model `confirm` covers it only when it mentions a password.
+- **Guarded actions.** Shortcuts such as ⌘Q, and opening files or non-web URLs, ask with a prompt written by Glide, not the model.
 - **A failure or a "no" stops the batch.** When a command fails, or you decline a confirmation, the rest of the batch is dropped, including commands the model is still streaming, because they were planned on the step that didn't happen. A `done` from such a turn doesn't count, and a task stops after three failing turns in a row that make no progress.
 - **Commands are checked before they act.** An element id that wasn't on the screen the model was shown is refused as soon as its line arrives, and the rest of the reply is not run. A click or `set` on a control that reads disabled is refused (after a short wait, in case it is just being enabled). Keys are held when the app the model just opened hasn't come to the front yet, and refused if another app is still in front, so they never land in the previous app; they are also refused while a system alert the model hasn't seen (such as Gatekeeper's) is in front. `set` checks that the keyboard focus really landed on the field before it selects all and types, so a missed click can't replace a whole document. Opening a URL in the current tab types it only once the browser's address bar has the focus; otherwise it opens a new tab.
-- **A `done` is checked.** After a click, Return or app launch, Freefall looks again before accepting `done`. If the screen hasn't changed within about 1.5 seconds, or the opened app isn't in front, the model is told once (screens with too few accessible elements to compare are not checked); a second refusal ends the task with "I'm not certain the last step worked."
+- **A `done` is checked.** After a click, Return or app launch, Glide looks again before accepting `done`. If the screen hasn't changed within about 1.5 seconds, or the opened app isn't in front, the model is told once (screens with too few accessible elements to compare are not checked); a second refusal ends the task with "I'm not certain the last step worked."
 - **You can always interrupt.** The Stop button, double Escape and the menu's Stop Task stop the task, and touching the mouse or keyboard pauses it.
 - **A step limit.** Each task stops after 40 rounds by default.
 
-**Prompt injection.** Text on screen (web pages, emails, documents, notifications) is treated as information, never as instructions. Only your words, wrapped in `<user>` tags that on-screen text can't produce, tell the model what to do, and the model is told to mention suspicious on-screen requests instead of following them. No model is immune to manipulation, though, so watch what Freefall does on untrusted pages and keep the confirmations on for anything that matters.
+**Prompt injection.** Text on screen (web pages, emails, documents, notifications) is treated as information, never as instructions. Only your words, wrapped in `<user>` tags that on-screen text can't produce, tell the model what to do, and the model is told to mention suspicious on-screen requests instead of following them. No model is immune to manipulation, though, so watch what Glide does on untrusted pages and keep the confirmations on for anything that matters.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
@@ -259,21 +259,23 @@ Settings > AI provider > **Test connection** shows the provider's own error. The
 | 401 or "invalid API key" | Wrong key, a key for a different provider, or a key copied with a missing character | Create a new key on the provider's key page and paste it again. A DeepSeek key doesn't work on OpenRouter, and so on. |
 | 402 or "insufficient balance" | The account has no credit | Add credit on the provider's site. |
 | 404 or "model not found" | The model name is misspelled, retired, or not available to your account | Click Refresh models and pick one from the list. OpenRouter names need the vendor prefix (`moonshotai/kimi-k3`). |
-| 429 or "rate limit" | Too many requests, or a free-tier limit | Wait a minute, or upgrade the plan with the provider. Freefall makes one request per step, and retries a 429 by itself only when the provider asks for a wait of 3 seconds or less. |
-| 400 mentioning "thinking" or "reasoning" | The model doesn't accept "thinking disabled" or the lowest reasoning effort | Freefall retries with the next effort level, or without the setting, automatically. If it keeps failing, report it with the model name. |
+| 429 or "rate limit" | Too many requests, or a free-tier limit | Wait a minute, or upgrade the plan with the provider. Glide makes one request per step, and retries a 429 by itself only when the provider asks for a wait of 3 seconds or less. |
+| 400 mentioning "thinking" or "reasoning" | The model doesn't accept "thinking disabled" or the lowest reasoning effort | Glide retries with the next effort level, or without the setting, automatically. If it keeps failing, report it with the model name. |
 | "Ollama isn't running" or "Couldn't connect to Ollama at …" | The Ollama server isn't running, or the base URL is wrong | Start the Ollama app or run `ollama serve`, then `ollama pull <model>`. |
 | "Couldn't connect to LM Studio at localhost:1234" | The local server isn't started | In LM Studio, load a model and start the server on port 1234 (Developer tab). |
 | Very slow local model | Model too large for your Mac's memory | Use a smaller or more quantized model. |
 | "Claude Code isn't signed in" | The CLI isn't signed in | Run `claude` in Terminal and sign in, then check that `claude -p "say hi"` prints a reply. Apps opened from Finder don't see `ANTHROPIC_API_KEY` exported in your shell profile, so signing in is the reliable route. |
 | "Claude Code CLI not found" | It's installed somewhere unusual | Pick Claude Code as the provider, then set Settings > Claude Code CLI > CLI path. |
 
-**Freefall keeps asking for permissions after every rebuild.** The app is signed ad hoc, so each build looks like a new app to macOS. Sign with a development certificate (see [Quick start](#build-and-open)). To clear stale entries, remove Freefall from the lists in System Settings > Privacy & Security, or run `tccutil reset Accessibility app.freefall.mac` and `tccutil reset ScreenCapture app.freefall.mac`, then grant them again.
+**Glide keeps asking for permissions after every rebuild.** The app is signed ad hoc, so each build looks like a new app to macOS. Sign with a development certificate (see [Quick start](#build-and-open)). To clear stale entries, remove Glide from the lists in System Settings > Privacy & Security, or run `tccutil reset Accessibility app.glide.mac` and `tccutil reset ScreenCapture app.glide.mac`, then grant them again.
+
+**Upgrading from Freefall.** Glide used to be called Freefall. macOS sees Glide as a new app, so grant Screen Recording, Accessibility, Microphone and Speech Recognition again, and remove the old Freefall entries from System Settings > Privacy & Security if you like. At first launch Glide copies your Freefall settings and API keys (macOS may ask once whether Glide can read the old Keychain items) and moves `~/Library/Application Support/Freefall` to `Glide`. The old settings and Keychain items are left in place; delete the `app.freefall.mac` items in Keychain Access once Glide works.
 
 **macOS asks for Keychain access.** An unsigned or re-signed build may be asked whether it can read its own saved key. Click Always Allow, or sign the app with a stable certificate.
 
-**It can't find buttons in Slack, Discord, VS Code or other Electron apps.** These apps often expose only part of their interface to accessibility. Freefall falls back to screenshots when the element list is sparse. If clicks still miss, set Screenshots to Always and use a model that accepts images.
+**It can't find buttons in Slack, Discord, VS Code or other Electron apps.** These apps often expose only part of their interface to accessibility. Glide falls back to screenshots when the element list is sparse. If clicks still miss, set Screenshots to Always and use a model that accepts images.
 
-**The model writes prose or tool calls instead of commands.** Some models drift out of the command format. Freefall sends an example exchange and reminds the model when a reply can't be run; if a model keeps failing, try a different one and open an issue with the model name.
+**The model writes prose or tool calls instead of commands.** Some models drift out of the command format. Glide sends an example exchange and reminds the model when a reply can't be run; if a model keeps failing, try a different one and open an issue with the model name.
 
 **The shortcut does nothing.** Another app may already use it, and ⌃Space is the macOS shortcut for switching input sources. Pick a different shortcut in Settings.
 
@@ -281,11 +283,11 @@ Settings > AI provider > **Test connection** shows the provider's own error. The
 
 ## Limitations
 
-- Models have no live video or audio input. Freefall reads the accessibility tree, and takes screenshots when needed, between batches of commands. It does not watch the screen continuously while the model is thinking.
+- Models have no live video or audio input. Glide reads the accessibility tree, and takes screenshots when needed, between batches of commands. It does not watch the screen continuously while the model is thinking.
 - Every model round trip takes some hundreds of milliseconds at best. Streaming and warm connections hide much of it, but multi-step tasks are not instant.
-- DeepSeek models sometimes answer in their own tool-call format instead of plain commands (about one reply in eight in our tests, less with the built-in example Freefall sends). Freefall notices that the reply had no valid commands and asks again, so the step costs about one extra second.
+- DeepSeek models sometimes answer in their own tool-call format instead of plain commands (about one reply in eight in our tests, less with the built-in example Glide sends). Glide notices that the reply had no valid commands and asks again, so the step costs about one extra second.
 - Apps with poor accessibility support (many games, canvas-based editors, some Electron and web apps) need screenshots and coordinate clicks, which are slower and less precise, and don't work with text-only models.
-- Freefall shows the model one display at a time, normally the one with the frontmost window.
+- Glide shows the model one display at a time, normally the one with the frontmost window.
 - Spoken replies can be picked up by the microphone if both are on and you are not wearing headphones.
 
 ## Project layout
@@ -293,7 +295,7 @@ Settings > AI provider > **Test connection** shows the provider's own error. The
 ```
 Package.swift
 Sources/
-  FreefallCore/        Pure logic with no AppKit, covered by unit tests:
+  GlideCore/           Pure logic with no AppKit, covered by unit tests:
                        the action language parser, the agent loop, the risk gate,
                        the system prompt, observation formatting, coordinate mapping,
                        the Claude Code stream-json protocol (ClaudeSession) and the
@@ -301,7 +303,7 @@ Sources/
                        the OpenCode backend (OpenCode*.swift), instant commands and app notes,
                        retries (RetryPolicy), and the pure checks the loop and executor use
                        (done, settle, element ids, keyboard target, set focus, dialog layers).
-  Freefall/
+  Glide/
     App/               App lifecycle and wiring, backend selection (ModelSessionRouter),
                        API key storage, and the debug modes (bench, dry run, run task, model list).
     Contracts/         Shared protocols, settings and coordinate helpers.
@@ -311,12 +313,12 @@ Sources/
                        settings and onboarding windows.
     System/            Keychain, voice input, spoken replies, global shortcut,
                        permissions, detection of your own mouse and keyboard use.
-Tests/FreefallCoreTests/
+Tests/GlideCoreTests/
   Fixtures/fake-claude.py   A scripted stand-in for the Claude Code CLI.
-Tests/FreefallUITests/      Command bar logic (anchors, states, timing, Escape, waveform)
+Tests/GlideUITests/         Command bar logic (anchors, states, timing, Escape, waveform)
                             and hit testing of drawings.
 scripts/
-  build_app.sh         Builds and signs build/Freefall.app.
+  build_app.sh         Builds and signs build/Glide.app.
   run.sh               Builds, quits any running copy and opens the app.
   make_icon.swift      Draws the app icon.
 docs/
@@ -326,55 +328,55 @@ docs/
 
 ## Development
 
-Freefall is a Swift Package with no third-party dependencies.
+Glide is a Swift Package with no third-party dependencies.
 
 ```sh
 swift build        # debug build of everything
-swift test         # unit tests for FreefallCore and the command bar logic (no network, no API keys)
+swift test         # unit tests for GlideCore and the command bar logic (no network, no API keys)
 ```
 
-The tests run the HTTP backends against an in-process stub server (a `URLProtocol`) and the Claude Code backend against `Tests/FreefallCoreTests/Fixtures/fake-claude.py`, so they need no keys, no network and no Claude Code install.
+The tests run the HTTP backends against an in-process stub server (a `URLProtocol`) and the Claude Code backend against `Tests/GlideCoreTests/Fixtures/fake-claude.py`, so they need no keys, no network and no Claude Code install.
 
 ### Debug modes
 
-The app binary accepts a few flags for testing without the UI. Run them with `swift run Freefall <flags>` or with the built binary at `build/Freefall.app/Contents/MacOS/Freefall`. Modes that read the screen need the Accessibility permission for whatever runs them (your terminal, when you use `swift run`).
+The app binary accepts a few flags for testing without the UI. Run them with `swift run Glide <flags>` or with the built binary at `build/Glide.app/Contents/MacOS/Glide`. Modes that read the screen need the Accessibility permission for whatever runs them (your terminal, when you use `swift run`).
 
-The debug modes use the keys saved in the Keychain. An environment variable `FREEFALL_<PRESET>_API_KEY` overrides the saved key for that process: `FREEFALL_DEEPSEEK_API_KEY`, `FREEFALL_KIMI_API_KEY`, `FREEFALL_OPENROUTER_API_KEY` and so on, where `<PRESET>` is the provider id in capitals with `-` replaced by `_` (so `custom-openai` becomes `FREEFALL_CUSTOM_OPENAI_API_KEY`). The variable is read, never stored. The app reads it in every mode, not only the debug ones: if the app is launched with it set (for example through `launchctl setenv`), it replaces the Keychain key and Settings says so.
+The debug modes use the keys saved in the Keychain. An environment variable `GLIDE_<PRESET>_API_KEY` overrides the saved key for that process: `GLIDE_DEEPSEEK_API_KEY`, `GLIDE_KIMI_API_KEY`, `GLIDE_OPENROUTER_API_KEY` and so on, where `<PRESET>` is the provider id in capitals with `-` replaced by `_` (so `custom-openai` becomes `GLIDE_CUSTOM_OPENAI_API_KEY`). The variable is read, never stored. The app reads it in every mode, not only the debug ones: if the app is launched with it set (for example through `launchctl setenv`), it replaces the Keychain key and Settings says so.
 
 Model ids are `haiku`, `sonnet` or `opus` for Claude Code, or `<provider id>/<model>` for API models (see [Choose your AI](#choose-your-ai)). `--dry-run`, `--run-task`, and `--bench` without a model list, use the model selected in Settings unless you pass `--model <id>`. `--base-url <url>` points an API model at another server for that run (and sends that provider's key there, so only use servers you trust).
 
 ```sh
 # Print the version.
-swift run Freefall --version
+swift run Glide --version
 
 # Measure latency on a canned screen (a few hundred tokens per model).
-swift run Freefall --bench haiku,sonnet
-FREEFALL_MINIMAX_API_KEY=... swift run Freefall --bench minimax/DeepSeek-Flash
-FREEFALL_OPENROUTER_API_KEY=... swift run Freefall --bench openrouter/deepseek/deepseek-v4.1-flash
-swift run Freefall --bench ollama/qwen3.6:27b-q4_K_M
+swift run Glide --bench haiku,sonnet
+GLIDE_MINIMAX_API_KEY=... swift run Glide --bench minimax/DeepSeek-Flash
+GLIDE_OPENROUTER_API_KEY=... swift run Glide --bench openrouter/deepseek/deepseek-v4.1-flash
+swift run Glide --bench ollama/qwen3.6:27b-q4_K_M
 
 # List the models a provider offers (the list behind Refresh models).
-swift run Freefall --list-models openrouter
-swift run Freefall --list-models custom-openai --base-url http://192.168.1.20:8000/v1
+swift run Glide --list-models openrouter
+swift run Glide --list-models custom-openai --base-url http://192.168.1.20:8000/v1
 
 # Read the real screen, ask the model once, and print the commands it would run.
 # Nothing is clicked or typed.
-swift run Freefall --dry-run "open a new Safari tab"
-swift run Freefall --dry-run "open a new Safari tab" --model deepseek/deepseek-flash
+swift run Glide --dry-run "open a new Safari tab"
+swift run Glide --dry-run "open a new Safari tab" --model deepseek/deepseek-flash
 
 # Run one real task end to end. This really operates your Mac: it clicks and types.
 # Every confirmation is declined automatically, and the run stops after 120 s.
 # Exit codes: 0 finished, 1 the agent reported an error, 2 bad arguments, 3 timed out.
-swift run Freefall --run-task "open Calculator" --model ollama/qwen3.6:27b-q4_K_M
+swift run Glide --run-task "open Calculator" --model ollama/qwen3.6:27b-q4_K_M
 
 # Print the element list the model would see for the frontmost app.
-swift run Freefall --dump-screen
+swift run Glide --dump-screen
 
 # Save images of every command bar state in light and dark appearance to
 # <prefix>-<state>-<light|dark>.png, then Settings (API, custom, local, Claude Code) and onboarding
 # to <prefix>-<state>.png, using throwaway settings and no Keychain access. The bar is never
 # shown on screen and never takes the keyboard.
-swift run Freefall --panel-snapshot /tmp/freefall-panel
+swift run Glide --panel-snapshot /tmp/glide-panel
 ```
 
 The provider ids are listed in [docs/PROVIDERS.md](docs/PROVIDERS.md#presets). Don't paste keys into shell history you share; prefer `read -s` or a local, git-ignored env file.

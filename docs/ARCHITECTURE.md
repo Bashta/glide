@@ -1,6 +1,6 @@
 # Architecture
 
-This page explains how Freefall turns an instruction into clicks, where the time goes, and which parts keep it safe. File names are relative to the repository root.
+This page explains how Glide turns an instruction into clicks, where the time goes, and which parts keep it safe. File names are relative to the repository root.
 
 ## Overview
 
@@ -18,12 +18,12 @@ This page explains how Freefall turns an instruction into clicks, where the time
 
 The code is split into two targets:
 
-- **FreefallCore** (`Sources/FreefallCore`) is pure logic with no AppKit: the agent loop, the action language parser, the risk gate, the system prompt, observation formatting, coordinate mapping and both model backends. It talks to the rest of the app through protocols (`Sources/FreefallCore/Protocols.swift`) and is covered by unit tests.
-- **Freefall** (`Sources/Freefall`) is the macOS app: perception, actuation, UI, voice, the Keychain and the wiring in `App/AppDelegate.swift`.
+- **GlideCore** (`Sources/GlideCore`) is pure logic with no AppKit: the agent loop, the action language parser, the risk gate, the system prompt, observation formatting, coordinate mapping and both model backends. It talks to the rest of the app through protocols (`Sources/GlideCore/Protocols.swift`) and is covered by unit tests.
+- **Glide** (`Sources/Glide`) is the macOS app: perception, actuation, UI, voice, the Keychain and the wiring in `App/AppDelegate.swift`.
 
 ## The agent loop
 
-`AgentController` (`Sources/FreefallCore/AgentController.swift`) runs on the main actor:
+`AgentController` (`Sources/GlideCore/AgentController.swift`) runs on the main actor:
 
 1. **Observe.** Ask `Perceiving` for a `ScreenObservation` of the frontmost app.
 2. **Send.** Format it as a `<screen>` block, add your words inside `<user>` tags (`TurnMessage` in `SystemPrompt.swift`) and send it to the session, with a screenshot if one is needed.
@@ -41,7 +41,7 @@ Steering, stopping and errors bump a task *generation* number. Every asynchronou
 
 **Progress checks.** After each batch has settled, the loop compares the new screen with the one the batch acted on (`ScreenFingerprint`: a hash of the window title and every element's role, label, value with its full length, state, layer and frame). If nothing changed, the next `<screen>` says so; if the model then repeats the same commands, it is told not to; a third identical batch with no effect ends the task. Because of the settle step, a slow app isn't reported as unchanged after the first short look.
 
-**Instant commands.** Before starting a model turn, `InstantCommands` checks the request against a small grammar: `open <app or address>`, `go to <address>`, `scroll up/down`, `page up/down`, "again" or "more" within 15 s of an instant scroll, and shortcuts such as "new tab", "undo" and "select all". Shortcuts depend on the frontmost app (`KnownApps` in `InstantCommands.swift`): ⌘R is Reload in a browser but Reply in Mail, so "reload", "go back" and "go forward" run instantly only in browsers, and tab shortcuts only in browsers, Finder and the terminals. When Freefall itself is in front (after Settings), key shortcuts go to the model, which hands activation back first. A match runs straight through the risk gate and the executor, with no model call. Anything ambiguous ("open the settings", "open Safari and search…") goes to the model, and so does a match whose command fails, with the failure in its feedback.
+**Instant commands.** Before starting a model turn, `InstantCommands` checks the request against a small grammar: `open <app or address>`, `go to <address>`, `scroll up/down`, `page up/down`, "again" or "more" within 15 s of an instant scroll, and shortcuts such as "new tab", "undo" and "select all". Shortcuts depend on the frontmost app (`KnownApps` in `InstantCommands.swift`): ⌘R is Reload in a browser but Reply in Mail, so "reload", "go back" and "go forward" run instantly only in browsers, and tab shortcuts only in browsers, Finder and the terminals. When Glide itself is in front (after Settings), key shortcuts go to the model, which hands activation back first. A match runs straight through the risk gate and the executor, with no model call. Anything ambiguous ("open the settings", "open Safari and search…") goes to the model, and so does a match whose command fails, with the failure in its feedback.
 
 **App notes.** `AppNotes` adds a line of tips for the frontmost app (by bundle id) to the `<screen>` block. Users can add or hide notes in `AppNotes.json`.
 
@@ -59,18 +59,18 @@ Unknown or malformed lines are reported back to the model in the next turn inste
 
 ## Perception
 
-`PerceptionEngine` (`Sources/Freefall/Perception`) builds observations:
+`PerceptionEngine` (`Sources/Glide/Perception`) builds observations:
 
 - **The accessibility tree** of the frontmost app is read on a background queue with a time budget (about 180 ms) and a per-request timeout, so a hung app can't stall the loop. Interesting elements become one line each, with an id the model can refer to: `#12 button "Send" @1180,640`. Ids are resolved back to live `AXUIElement`s when the executor needs them.
 - **Layers.** Menus, popovers, sheets and dialogs (including web pages' ARIA dialogs) are layers (`ElementLayers.swift`): what clicks and keys reach while they are open. Their subtrees are walked first, and a sheet or web dialog that holds the focus is found from the focused element even when the window walk wouldn't reach it in time. `ElementSelection` gives layer elements the first 120 of the 220 element slots, so a sheet's buttons are never cut for a long page behind it. Elements in a layer are tagged ` (in sheet)`, ` (in dialog)` and so on when something is behind the layer, the element list is preceded by an `open sheet: "…"` line (or `open dialog`, `open popover`; at most two) holding the sheet's or dialog's text (title and texts, up to 200 characters, 120 in the header), and each element carries that text for the risk gate. An unfocused dialog window, such as a settings or progress panel beside the window in use, is not a layer.
 - **Password fields** (`AXSecureTextField`) are listed without their value.
 - **Screenshots** come from a ScreenCaptureKit stream that runs in the background, so a recent frame is ready when one is needed. They are encoded as JPEG off the main thread at the configured width (1024, 1280 or 1568 px). In Auto mode a screenshot is attached only when the model asks (`look screenshot`) or when the element list is too sparse to be useful, typical of games, canvases and some web apps. `PerceptionEngine.observe(screenshotIf:)` reads the tree once and captures the frame after the walk only when the element list isn't enough, or alongside the walk when the tree is sure to be empty (no Accessibility, no app); `ScreenshotDecision` holds that rule. Sparse screens don't pay for a second walk.
-- **On-screen text is neutralized**: `ObservationFormatter` strips anything that looks like Freefall's own tags, so a web page can't forge a `<user>` instruction.
+- **On-screen text is neutralized**: `ObservationFormatter` strips anything that looks like Glide's own tags, so a web page can't forge a `<user>` instruction.
 - The canvas (`Geometry.swift`) maps between screenshot pixels and screen points, so `click 640,400` lands where the model saw it.
 
 ## Actuation
 
-`ActionExecutor` (`Sources/Freefall/Actuation`) runs actions strictly in order on one worker task:
+`ActionExecutor` (`Sources/Glide/Actuation`) runs actions strictly in order on one worker task:
 
 - Mouse and keyboard input are posted as `CGEvent`s (`InputController.swift`). The pointer glides to its target at the configured mouse speed, and key names are mapped through the current keyboard layout.
 - `set` refuses targets that never take text (buttons, links, labels) before anything moves. It then tries to focus the field through Accessibility and skips the glide and click when the focus reads back as the target; otherwise it clicks and polls the focus for up to 250 ms. `SetFocusCheck` decides whether the focus landed: on the target, inside it, or on a text field around it (a combo box) counts; a web dialog or page that kept the focus doesn't. Only then does it press ⌘A and type, checking first whether the focused field is a password field. An unknown focus still proceeds, because some Electron apps report none.
@@ -78,12 +78,12 @@ Unknown or malformed lines are reported back to the model in the next turn inste
 - `open <url>` in a browser that already has a window presses ⌘L and types only when `AddressBarCheck` confirms the focus is in the address bar (a text field or combo box of that browser, not inside the web area); otherwise it opens a new tab.
 - Clicks and `set` on a button or field whose live `AXEnabled` is false are refused, after up to 300 ms for a control that is just being enabled (`ElementCheck.untilEnabled`). A click on an element behind an open sheet fails at once.
 - Right before an unmodified Return or Space, and before each Return inside typed text, the executor reads the live keyboard target (`ActuationAX.keyTarget`, with a 400 ms read budget): the focused element and, for Return, the default button of the sheet or window unless focus is in a text area. `LiveKeyCheck` asks the user when that would press a risky button. A failed read asks nothing.
-- Drawings go to a transparent overlay window (`UI/OverlayController.swift`). Freefall's own windows are invisible to perception and let clicks pass through, so they never get in the model's way. When the user's pointer rests on a drawing, a small remove button appears over it; only that 22 pt panel takes clicks, and events Freefall posted itself never reach it.
+- Drawings go to a transparent overlay window (`UI/OverlayController.swift`). Glide's own windows are invisible to perception and let clicks pass through, so they never get in the model's way. When the user's pointer rests on a drawing, a small remove button appears over it; only that 22 pt panel takes clicks, and events Glide posted itself never reach it.
 - When you move the mouse or type, `UserActivityMonitor` pauses the executor; when you stop, it resumes and the model is told the screen may have changed.
 
 ## The command bar
 
-The command bar lives in `Sources/Freefall/UI`: `CommandPanelController` owns the non-activating panel and talks to the agent through `AgentUI`, `CommandPanelModel` holds its state, and `CommandPanelView` draws it. The parts that decide behaviour are pure and covered by `Tests/FreefallUITests`:
+The command bar lives in `Sources/Glide/UI`: `CommandPanelController` owns the non-activating panel and talks to the agent through `AgentUI`, `CommandPanelModel` holds its state, and `CommandPanelView` draws it. The parts that decide behaviour are pure and covered by `Tests/GlideUITests`:
 
 - `CommandBarSurface.resolve` picks one surface from the state with a fixed precedence: confirming, listening or steering while voice is on, transcribing, working or steering, error, conversation or typing (when focused), finished, typing (an unsent draft), resting. The resting surface is 220 pt wide; every other one is 520 pt.
 - `CommandBarAnchor` places the bar at the top of the visible frame, leading, center or trailing; a drag snaps to the third of the screen the bar was dropped in, and the choice is saved. The bar re-anchors when the screen configuration changes, and layout waits while a drag is in progress.
@@ -94,7 +94,7 @@ The panel never takes the keyboard on its own: a confirmation card appears witho
 
 ## Sessions and backends
 
-`AgentController` talks to one `ClaudeSessioning`. The app gives it a `ModelSessionRouter` (`Sources/Freefall/App/ModelSessionRouter.swift`), which forwards to the backend of the selected model and creates only the backend in use. Model ids without a provider prefix (`haiku`, `sonnet`, `opus`) go to Claude Code; ids of the form `<preset>/<model>` go to the HTTP backend with that preset.
+`AgentController` talks to one `ClaudeSessioning`. The app gives it a `ModelSessionRouter` (`Sources/Glide/App/ModelSessionRouter.swift`), which forwards to the backend of the selected model and creates only the backend in use. Model ids without a provider prefix (`haiku`, `sonnet`, `opus`) go to Claude Code; ids of the form `<preset>/<model>` go to the HTTP backend with that preset.
 
 **ClaudeSession** (`ClaudeSession.swift`, `ClaudeStream.swift`, `ClaudeCLI.swift`) runs the local Claude Code CLI as a long-lived process:
 
@@ -115,7 +115,7 @@ Built-in tools, MCP servers, plugins, slash commands and `CLAUDE.md` files are a
 - resends a request after a transient failure (`HTTPRetryPolicy` in `RetryPolicy.swift`): a dropped pooled connection at once; connection setup failures, 500/502/503/504/529 (also in-stream overload errors) and a stream cut off early after 400 ms and then 1200 ms; a 429 only with a `Retry-After` of 3 s or less. At most two retries within 6 s, and only while no text has been emitted and the reply hasn't finished, since a line of it may already have run. Settings' connection test never retries;
 - turns provider errors (Anthropic, OpenAI, Ollama and MiniMax shapes) into short, actionable messages that never contain the key.
 
-**OpenCodeSession** (`OpenCodeSession.swift`, `OpenCodeEvents.swift`, `OpenCodeCLI.swift`) has the same contract but runs a local `opencode serve` process with an isolated configuration and an agent whose only tool, `read`, must ask for permission; Freefall rejects every request, so no tool runs (OpenCode's free models refuse requests with no tools at all). A turn is one `prompt_async` call; `OpenCodeTurnReader` turns the server's event stream (message and part updates, text deltas, session status, tool permission requests) into text, usage, the end of the turn and permission requests, which `OpenCodeSession` rejects through `POST /permission/{id}/reply`. A "retry" status (rate limit) fails the turn at once.
+**OpenCodeSession** (`OpenCodeSession.swift`, `OpenCodeEvents.swift`, `OpenCodeCLI.swift`) has the same contract but runs a local `opencode serve` process with an isolated configuration and an agent whose only tool, `read`, must ask for permission; Glide rejects every request, so no tool runs (OpenCode's free models refuse requests with no tools at all). A turn is one `prompt_async` call; `OpenCodeTurnReader` turns the server's event stream (message and part updates, text deltas, session status, tool permission requests) into text, usage, the end of the turn and permission requests, which `OpenCodeSession` rejects through `POST /permission/{id}/reply`. A "retry" status (rate limit) fails the turn at once.
 
 The provider list lives in `ModelPreset` in `HTTPModelConfig.swift`; see [PROVIDERS.md](PROVIDERS.md).
 
@@ -129,7 +129,7 @@ From the model outward:
 4. **Scoped confirms.** Each gate question carries waiver words: for a risky button, its label's words, without small words like "the" or "my" and without shortcut hints ("Send (⌘Enter)" needs only "send"); for ⌘Return, ⇧⌘D in Mail and Return in a messaging app, "send". Questions about a dialog warning, a drag to the Trash or a shell command have none, so no `confirm` can stand in for them. A model-written `confirm` right before the risky command stands in for the question only when it contains all the waiver words (`RiskGate.covers`), so an injected `confirm "Open settings?"` can't get a click on "Delete account" approved. A `confirm` covers the password-field prompt only when it mentions a password (`PasswordCheck`).
 5. **Re-checking the target.** Right before a click, the executor reads the element again. If its role changed, its label changed in a way that matters (a "Cancel" that became "Delete"), another window or app now covers it, it sits behind an open sheet, or it reads disabled, the click is refused and the model is told to look again. Right before Return or Space, `LiveKeyCheck` reads what the key would press (see Actuation).
 6. **Keys go where the model meant.** `KeyboardTarget` holds keys for an app that hasn't come to the front yet and refuses them while an unseen system alert is in front; `SetFocusCheck` stops `set` from pressing ⌘A outside the target field; `AddressBarCheck` stops a URL from being typed into a page.
-7. **The executor's own prompts.** Typing into a password field (or a field it can't classify), guarded shortcuts such as ⌘Q, and opening files or non-web URLs need approval with a prompt Freefall writes. Approvals are narrow: a password approval covers that field only, a `confirm` covers the next action only and is cleared at the turn boundary, and a just-approved guarded shortcut covers the default button its own prompt names, once.
+7. **The executor's own prompts.** Typing into a password field (or a field it can't classify), guarded shortcuts such as ⌘Q, and opening files or non-web URLs need approval with a prompt Glide writes. Approvals are narrow: a password approval covers that field only, a `confirm` covers the next action only and is cleared at the turn boundary, and a just-approved guarded shortcut covers the default button its own prompt names, once.
 8. **Failures and declines stick.** A failed command or a "no" drops the rest of the queue (`BatchDrop`), commands still streaming are dropped until the loop has told the model, and a `done` from that turn is refused.
 9. **You.** The Stop button, double Escape and Stop Task stop everything, touching the mouse pauses, and the step limit ends runaway tasks. A task also stops when the same commands repeat three times without changing the screen, or after three failing turns in a row that make no progress.
 
@@ -151,7 +151,7 @@ Most of the time is the model round trip, so the design starts it sooner, shorte
 
 ## Testing
 
-`Tests/FreefallCoreTests` covers FreefallCore without network or keys:
+`Tests/GlideCoreTests` covers GlideCore without network or keys:
 
 - the parser, the risk gate, key codes, geometry and observation formatting;
 - the pure checks: `BatchDrop`, `DoneCheck` and `ElementTargetCheck` (`LoopChecksTests.swift`), `SettleTracker`, `KeyboardTarget`, `SetFocusCheck` and `AddressBarCheck`, `ElementLayers` and `ElementSelection`;
@@ -159,4 +159,4 @@ Most of the time is the model round trip, so the design starts it sooner, shorte
 - `ClaudeSession` against `Fixtures/fake-claude.py`, a scripted stand-in for the CLI;
 - `HTTPModelSession` against `StubServer` / `StubURLProtocol`, an in-process stub that records requests and replays streamed responses, including retries and the effort ladder (`HTTPModelRetryTests.swift`).
 
-`Tests/FreefallUITests` covers the command bar's pure logic in the app target: anchors and snapping, surface precedence, collapse timing, Escape handling, the waveform, and hit testing of on-screen drawings.
+`Tests/GlideUITests` covers the command bar's pure logic in the app target: anchors and snapping, surface precedence, collapse timing, Escape handling, the waveform, and hit testing of on-screen drawings.

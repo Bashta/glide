@@ -21,11 +21,11 @@ Security problems: please don't open an issue; see SECURITY.md.
 2.
 3.
 
-**Instruction you gave Freefall**
+**Instruction you gave Glide**
 
 **Setup**
 
-- Freefall version or commit:
+- Glide version or commit:
 - macOS version and Mac (Apple Silicon or Intel):
 - AI provider (Claude Code, MiniMax, DeepSeek, Kimi, OpenRouter, Anthropic API, OpenAI, Gemini, Groq, Ollama, LM Studio, custom):
 - Model (as shown in Settings, e.g. `moonshotai/kimi-k3` on OpenRouter):
@@ -36,7 +36,7 @@ Security problems: please don't open an issue; see SECURITY.md.
 **Error message or output**
 
 <!-- The message shown in the command bar or by Settings > Test connection. For model problems, the output of
-`swift run Freefall --dry-run "<your instruction>"` helps a lot. -->
+`swift run Glide --dry-run "<your instruction>"` helps a lot. -->
 
 ```
 ```

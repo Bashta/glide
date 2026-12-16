@@ -13,7 +13,7 @@
 
 - [ ] `swift build` succeeds with no new warnings
 - [ ] `swift test` passes
-- [ ] New FreefallCore behavior has tests; tests make no network calls and contain no real keys
+- [ ] New GlideCore behavior has tests; tests make no network calls and contain no real keys
 - [ ] No API key, token or personal data is printed, logged, committed or visible in screenshots
 - [ ] Safety behavior (confirmations, risk gate, password fields) is unchanged, or the change is explained above
 - [ ] README, `docs/` and `CHANGELOG.md` are updated where users or contributors would notice
