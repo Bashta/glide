@@ -153,6 +153,9 @@ final class VoiceModelStore: ObservableObject {
     /// `FinalTranscriptDecision.deadline`. Runs off the main actor; never blocks it.
     func transcribe(_ samples: [Float], language: String) async -> ModelTranscriptOutcome {
         guard let models else {
+            // A failed preparation is retried when listening starts again or from Settings, not on every
+            // utterance (offline, each one would start another download and flip Settings back to 0%).
+            if case .failed = state { return .notReady }
             prepare()
             return .notReady
         }
