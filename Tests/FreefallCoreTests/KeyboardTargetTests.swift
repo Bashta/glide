@@ -1,0 +1,94 @@
+import XCTest
+@testable import FreefallCore
+
+final class KeyboardTargetTests: XCTestCase {
+    private let own: Int32 = 100
+
+    // MARK: - verdict
+
+    func testNoPendingAppProceeds() {
+        XCTAssertEqual(KeyboardTarget.verdict(pending: nil, front: 7, ownPID: own, deadlinePassed: false), .proceed)
+        XCTAssertEqual(KeyboardTarget.verdict(pending: nil, front: nil, ownPID: own, deadlinePassed: true), .proceed)
+    }
+
+    func testMatchingFrontAppProceeds() {
+        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: 42, ownPID: own, deadlinePassed: false), .proceed)
+        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: 42, ownPID: own, deadlinePassed: true), .proceed)
+    }
+
+    func testFreefallInFrontWaitsThenRefuses() {
+        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: own, ownPID: own, deadlinePassed: false), .wait)
+        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: own, ownPID: own, deadlinePassed: true), .refuse)
+    }
+
+    func testOwnPIDNeverCountsAsTheTarget() {
+        XCTAssertEqual(KeyboardTarget.verdict(pending: own, front: own, ownPID: own, deadlinePassed: false), .wait)
+    }
+
+    func testOtherAppWaitsThenRefusesAtDeadline() {
+        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: 7, ownPID: own, deadlinePassed: false), .wait)
+        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: 7, ownPID: own, deadlinePassed: true), .refuse)
+    }
+
+    func testUnreadableFrontAppWaits() {
+        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: nil, ownPID: own, deadlinePassed: false), .wait)
+        XCTAssertEqual(KeyboardTarget.verdict(pending: 42, front: nil, ownPID: own, deadlinePassed: true), .refuse)
+    }
+
+    func testRefusalMessageNamesBothAppsAndAsksToLook() {
+        let message = KeyboardTarget.refusalMessage(front: "Terminal", expected: "Notes")
+        XCTAssertEqual(message, "keys not sent: Terminal is in front, not Notes; look again")
+        XCTAssertTrue(KeyboardTarget.refusalMessage(front: nil, expected: "Notes").contains("another app is in front"))
+    }
+
+    // MARK: - Hold
+
+    func testHoldEndsAtTheNextObservation() {
+        let seen = Date(timeIntervalSince1970: 1_000)
+        let hold = KeyboardTarget.Hold(pid: 42, name: "Notes", observationStamp: seen, generation: 3)
+        XCTAssertFalse(hold.isStale(observationStamp: seen, generation: 3))
+        XCTAssertTrue(hold.isStale(observationStamp: seen.addingTimeInterval(2), generation: 3))
+        XCTAssertTrue(hold.isStale(observationStamp: nil, generation: 3))
+    }
+
+    func testHoldEndsWhenTheQueueIsCancelled() {
+        let seen = Date(timeIntervalSince1970: 1_000)
+        let hold = KeyboardTarget.Hold(pid: 42, name: "Notes", observationStamp: seen, generation: 3)
+        XCTAssertTrue(hold.isStale(observationStamp: seen, generation: 4))
+    }
+
+    func testHoldWithoutAnyObservationLastsUntilOneArrives() {
+        let hold = KeyboardTarget.Hold(pid: 42, name: "Notes", observationStamp: nil, generation: 0)
+        XCTAssertFalse(hold.isStale(observationStamp: nil, generation: 0))
+        XCTAssertFalse(hold.refused)
+    }
+
+    // MARK: - System dialogs
+
+    func testUnseenGatekeeperDialogIsRefused() {
+        XCTAssertTrue(KeyboardTarget.isUnseenSystemPrompt(frontBundle: "com.apple.coreservices.uiagent",
+                                                         observedBundle: "com.apple.Safari"))
+        XCTAssertTrue(KeyboardTarget.isUnseenSystemPrompt(frontBundle: "com.apple.UserNotificationCenter",
+                                                         observedBundle: "com.apple.mail"))
+        XCTAssertTrue(KeyboardTarget.isUnseenSystemPrompt(frontBundle: "com.apple.coreservices.uiagent",
+                                                         observedBundle: nil))
+    }
+
+    func testSystemDialogTheModelSawIsAllowed() {
+        XCTAssertFalse(KeyboardTarget.isUnseenSystemPrompt(frontBundle: "com.apple.coreservices.uiagent",
+                                                          observedBundle: "com.apple.coreservices.uiagent"))
+        XCTAssertFalse(KeyboardTarget.isUnseenSystemPrompt(frontBundle: "com.apple.UserNotificationCenter",
+                                                          observedBundle: "com.apple.usernotificationcenter"))
+    }
+
+    func testOrdinaryAppsAndSecurityAgentAreNotSystemPrompts() {
+        XCTAssertFalse(KeyboardTarget.isUnseenSystemPrompt(frontBundle: "com.apple.Terminal", observedBundle: "com.apple.Safari"))
+        XCTAssertFalse(KeyboardTarget.isUnseenSystemPrompt(frontBundle: "com.apple.SecurityAgent", observedBundle: "com.apple.Safari"))
+        XCTAssertFalse(KeyboardTarget.isUnseenSystemPrompt(frontBundle: nil, observedBundle: "com.apple.Safari"))
+    }
+
+    func testSystemPromptMessageAsksToLook() {
+        XCTAssertTrue(KeyboardTarget.systemPromptMessage(front: "CoreServicesUIAgent").hasSuffix("look again"))
+        XCTAssertTrue(KeyboardTarget.systemPromptMessage(front: nil).hasPrefix("keys not sent"))
+    }
+}

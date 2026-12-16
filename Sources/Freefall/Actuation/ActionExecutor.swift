@@ -58,6 +58,10 @@ final class ActionExecutor: ActionExecuting {
     private var lastExactApproval: (prompt: String, uptime: TimeInterval)?
     private var isDroppingAfterDecline = false
     private var droppedAfterDeclineCount = 0
+    /// Set when an `open` returned before its app came to the front: keys wait for that app (see
+    /// `ensureKeyboardTarget`). It ends when the app is in front, at the next observation, or on
+    /// `cancelAll` (a new generation).
+    private var keyboardHold: KeyboardTarget.Hold?
 
     private static let logger = Logger(subsystem: "app.freefall", category: "executor")
     /// How long an approval stays usable (a `confirm` for the next action, a password approval for
@@ -80,6 +84,12 @@ final class ActionExecutor: ActionExecuting {
     /// Polling for focus to move after a Tab or Return, and the longest wait for it.
     private static let focusPoll: Duration = .milliseconds(15)
     private static let focusMoveTimeout: Duration = .milliseconds(250)
+    /// Polling for focus to land after `set` clicks its target or after ⌘L, and the longest wait.
+    private static let focusLandPoll: Duration = .milliseconds(25)
+    private static let focusLandTimeout: Duration = .milliseconds(250)
+    /// Polling for a held app to come to the front before keys are sent, and the longest wait.
+    private static let keyboardTargetPoll: Duration = .milliseconds(25)
+    private static let keyboardTargetTimeout: Duration = .milliseconds(500)
 
     init(resolver: any ElementResolving, overlay: any OverlayPresenting, settings: AppSettings,
          input: InputController = InputController(), launcher: AppLauncher = AppLauncher()) {
@@ -292,6 +302,7 @@ final class ActionExecutor: ActionExecuting {
 
         case .type(let text):
             await prepareKeyboard()
+            try await ensureKeyboardTarget()
             let field = await ActuationAX.focusedField()
             try Task.checkCancellation()
             announce(action, Self.typeDescription(Self.firstPart(of: text), into: field))
@@ -311,40 +322,35 @@ final class ActionExecutor: ActionExecuting {
                 try await requireExactApproval(prompt, generation: gen)
             }
             await prepareKeyboard()
+            try await ensureKeyboardTarget()
             try Task.checkCancellation()
             await input.press(combos)
             await settle(Self.keySettle)
 
         case .open(let target):
             announce(action, "Open \(target.truncatedForDisplay(48))")
-            if let url = AppLauncher.webURL(for: target), let browser = AppLauncher.frontmostBrowserWithWindow() {
+            // While keys are held for another app, no keys: the page opens through the launcher.
+            if let url = AppLauncher.webURL(for: target), activeKeyboardHold() == nil,
+               let browser = AppLauncher.frontmostBrowserWithWindow() {
                 // Same tab, like typing in the address bar: "open YouTube" then "play a video"
                 // must not leave the user with two YouTube tabs.
-                await prepareKeyboard()
-                try Task.checkCancellation()
-                await input.press([KeyCombo(modifiers: [.command], key: "l")])
-                await settle(Self.keySettle)
-                try Task.checkCancellation()
-                await input.type(url.absoluteString)
-                await input.press([KeyCombo(key: "return")])
-                await settle(Self.keySettle)
-                addFeedback("opened \(url.absoluteString.truncatedForDisplay(80)) in the current \(browser) tab")
+                if try await openInCurrentTab(url, in: browser) {
+                    addFeedback("opened \(url.absoluteString.truncatedForDisplay(80)) in the current \(browser.name) tab")
+                    break
+                }
+                let result = try await launcherResult {
+                    try await self.launcher.openWebPage(url, in: browser)
+                }
+                adoptOpenResult(result, note: "the address bar didn't take focus, so it opened in a new tab",
+                                generation: gen)
                 break
             }
-            let result: String
-            do {
-                result = try await launcher.open(target) { prompt in
-                    try await requireExactApproval(prompt, generation: gen)
+            let result = try await launcherResult {
+                try await self.launcher.open(target) { prompt in
+                    try await self.requireExactApproval(prompt, generation: gen)
                 }
-            } catch let error as ExecutorError {
-                throw error // the user declined
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                throw ExecutorError.failed(error.localizedDescription)
             }
-            try Task.checkCancellation()
-            addFeedback(result)
+            adoptOpenResult(result, note: nil, generation: gen)
 
         case .wait(let milliseconds):
             announce(action, action.shortDescription)
@@ -403,9 +409,16 @@ final class ActionExecutor: ActionExecuting {
         }
     }
 
-    /// Focuses the target with a click, selects all, then types the text (or deletes when empty).
+    /// Focuses the target, checks that the focus landed on it, selects all, then types the text
+    /// (or deletes when empty). A target that can never take text, or a focus that stays elsewhere
+    /// (the click hit a label or padding), is refused before ⌘A, so a document or page around the
+    /// field is never selected and replaced.
     private func set(_ target: Target, to text: String, action: Action, generation gen: Int) async throws {
-        let knownSecure = elementInfo(for: target)?.isSecure ?? false
+        let info = elementInfo(for: target)
+        if case .element(let id) = target, let refusal = SetFocusCheck.preflight(targetRole: info?.role, id: id) {
+            throw ExecutorError.failed(refusal)
+        }
+        let knownSecure = info?.isSecure ?? false
         announce(action, knownSecure
                  ? "Fill password field \(phrase(for: target))"
                  : "Set \(phrase(for: target)) to “\(Self.firstPart(of: text).truncatedForDisplay(32))”")
@@ -415,18 +428,23 @@ final class ActionExecutor: ActionExecuting {
             try await checkPasswordField(field, generation: gen)
         }
 
-        try await withPointerPassThrough(at: [resolved.point]) {
-            await glide(to: resolved.point)
+        let field: ActuationAX.FocusedField
+        if !knownSecure, let focused = await focusWithoutClicking(resolved) {
+            field = focused
+        } else {
+            try await withPointerPassThrough(at: [resolved.point]) {
+                await glide(to: resolved.point)
+                try Task.checkCancellation()
+                await input.click(at: resolved.point, button: .left, count: 1, modifiers: [])
+                overlay.showClickRipple(at: resolved.point)
+                await settle(Self.clickSettle)
+            }
             try Task.checkCancellation()
-            await input.click(at: resolved.point, button: .left, count: 1, modifiers: [])
-            overlay.showClickRipple(at: resolved.point)
-            await settle(Self.clickSettle)
+            await prepareKeyboard()
+            field = try await focusAfterClick(on: resolved, target: target)
         }
         try Task.checkCancellation()
-
-        await prepareKeyboard()
-        let field = await ActuationAX.focusedField()
-        try Task.checkCancellation()
+        try await ensureKeyboardTarget()
         // The element list may not have flagged it (e.g. a coordinate target): check what got focus.
         if !knownSecure { try await checkPasswordField(field, generation: gen) }
         await prepareKeyboard() // a question takes the keyboard
@@ -440,6 +458,49 @@ final class ActionExecutor: ActionExecuting {
             await settle(Self.keySettle)
         } else {
             try await typeGuarded(text, firstField: field, action: action, generation: gen)
+        }
+    }
+
+    /// The fast way into a native field: ask the app to focus it through accessibility, skipping
+    /// the glide and the click. Only for an element of the frontmost app (AX focus doesn't
+    /// activate an app, so keys would go elsewhere), and only when reading the focus back shows
+    /// the target has it. Nil means "click it instead".
+    private func focusWithoutClicking(_ resolved: ResolvedTarget) async -> ActuationAX.FocusedField? {
+        guard let element = resolved.element, let axElement = element.axElement,
+              element.pid == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        await prepareKeyboard()
+        guard !Task.isCancelled, await ActuationAX.setFocused(axElement) else { return nil }
+        let field = await ActuationAX.focusedField()
+        let relation = await ActuationAX.relation(of: field.element, to: axElement)
+        return SetFocusCheck.focusLanded(focusedRole: field.role, relation: relation) ? field : nil
+    }
+
+    /// After `set` clicked its target, reads the focus until it lands on the target (see
+    /// `SetFocusCheck.decide`) and returns that reading; throws when it never does.
+    private func focusAfterClick(on resolved: ResolvedTarget, target: Target) async throws -> ActuationAX.FocusedField {
+        let axTarget = resolved.element?.axElement
+        let name: String
+        switch target {
+        case .element(let id): name = "#\(id)"
+        case .point(let point): name = Self.pointText(point)
+        }
+        let deadline = ContinuousClock.now + Self.focusLandTimeout
+        while true {
+            let deadlinePassed = ContinuousClock.now >= deadline
+            let field = await ActuationAX.focusedField()
+            try Task.checkCancellation()
+            var relation = SetFocusCheck.FocusRelation.unknown
+            if let axTarget { relation = await ActuationAX.relation(of: field.element, to: axTarget) }
+            switch SetFocusCheck.decide(targetIsElement: axTarget != nil, focusedRole: field.role, relation: relation,
+                                        deadlinePassed: deadlinePassed, targetName: name) {
+            case .proceed:
+                return field
+            case .wait:
+                await settle(Self.focusLandPoll)
+                try Task.checkCancellation()
+            case .refuse(let message):
+                throw ExecutorError.failed(message)
+            }
         }
     }
 
@@ -484,6 +545,116 @@ final class ActionExecutor: ActionExecuting {
     /// question; hand it back to the app being controlled before posting keys.
     private func prepareKeyboard() async {
         if ActuationWindows.resignKeyFocus() { await settle(Self.focusSettle) }
+    }
+
+    /// Refuses to post keys when they would go to the wrong app: a system dialog the model hasn't
+    /// seen is in front, or an `open` returned before its app came to the front (`keyboardHold`).
+    /// In the second case it waits up to 500 ms for that app first. It never activates the app
+    /// itself: that could pull focus away from a dialog the app just opened. Costs one frontmost
+    /// lookup when nothing is held.
+    private func ensureKeyboardTarget() async throws {
+        let front = NSWorkspace.shared.frontmostApplication
+        let observedBundle = resolver.lastObservation?.bundleID
+        if KeyboardTarget.isUnseenSystemPrompt(frontBundle: front?.bundleIdentifier, observedBundle: observedBundle) {
+            Self.logger.info("Keys refused: \(front?.bundleIdentifier ?? "?", privacy: .public) is in front, observed \(observedBundle ?? "?", privacy: .public)")
+            throw ExecutorError.failed(KeyboardTarget.systemPromptMessage(front: front?.localizedName))
+        }
+        guard var hold = activeKeyboardHold() else { return }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        // After one refusal in this batch, later keys are refused at once instead of waiting again.
+        let deadline = ContinuousClock.now + (hold.refused ? .zero : Self.keyboardTargetTimeout)
+        while true {
+            let front = NSWorkspace.shared.frontmostApplication
+            switch KeyboardTarget.verdict(pending: hold.pid, front: front?.processIdentifier, ownPID: ownPID,
+                                          deadlinePassed: ContinuousClock.now >= deadline) {
+            case .proceed:
+                keyboardHold = nil
+                return
+            case .wait:
+                try await Task.sleep(for: Self.keyboardTargetPoll)
+            case .refuse:
+                hold.refused = true
+                keyboardHold = hold
+                let expectedBundle = NSRunningApplication(processIdentifier: hold.pid)?.bundleIdentifier
+                Self.logger.info("Keys refused: \(front?.bundleIdentifier ?? "?", privacy: .public) is in front, not \(expectedBundle ?? "?", privacy: .public)")
+                throw ExecutorError.failed(KeyboardTarget.refusalMessage(front: front?.localizedName, expected: hold.name))
+            }
+        }
+    }
+
+    /// The keyboard hold, unless it has ended (the model looked again, or the queue was cancelled).
+    private func activeKeyboardHold() -> KeyboardTarget.Hold? {
+        guard let hold = keyboardHold else { return nil }
+        if hold.isStale(observationStamp: resolver.lastObservation?.timestamp, generation: generation) {
+            keyboardHold = nil
+            return nil
+        }
+        return hold
+    }
+
+    /// Loads `url` in the frontmost browser's current tab: ⌘L, then the address and Return, but
+    /// only once the focus is in the browser's address bar and not in a field of the page. False
+    /// when it never got there (nothing was typed).
+    private func openInCurrentTab(_ url: URL, in browser: AppLauncher.FrontBrowser) async throws -> Bool {
+        await prepareKeyboard()
+        try Task.checkCancellation()
+        await input.press([KeyCombo(modifiers: [.command], key: "l")])
+        await settle(Self.keySettle)
+        let deadline = ContinuousClock.now + Self.focusLandTimeout
+        while true {
+            try Task.checkCancellation()
+            if await isAddressBarFocused(browserPID: browser.pid) { break }
+            guard ContinuousClock.now < deadline else { return false }
+            await settle(Self.focusLandPoll)
+        }
+        try Task.checkCancellation()
+        await input.type(url.absoluteString)
+        await input.press([KeyCombo(key: "return")])
+        await settle(Self.keySettle)
+        return true
+    }
+
+    /// Whether the keyboard focus is the address bar of the browser with `browserPID`.
+    private func isAddressBarFocused(browserPID: pid_t) async -> Bool {
+        let field = await ActuationAX.focusedField()
+        guard let element = field.element else { return false }
+        let pidMatches = ActuationAX.pid(of: element) == browserPID
+        // Only walk the parents of something that could be an address bar.
+        guard pidMatches, let role = field.role, AddressBarCheck.roles.contains(role) else { return false }
+        let inWebArea = await ActuationAX.isInsideWebArea(element)
+        return AddressBarCheck.accepts(role: role, inWebArea: inWebArea, pidMatches: pidMatches)
+    }
+
+    /// Runs a launcher call, turning its errors into feedback for the model; a decline and a
+    /// cancellation pass through unchanged.
+    private func launcherResult(_ body: () async throws -> AppLauncher.OpenResult) async throws -> AppLauncher.OpenResult {
+        let result: AppLauncher.OpenResult
+        do {
+            result = try await body()
+        } catch let error as ExecutorError {
+            throw error // the user declined
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ExecutorError.failed(error.localizedDescription)
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
+    /// Reports what `open` did. When its app isn't in front yet, keys are held for it so they
+    /// don't land in the previous app; an `open` that did bring its app forward ends any hold.
+    private func adoptOpenResult(_ result: AppLauncher.OpenResult, note: String?, generation gen: Int) {
+        var message = result.message
+        if let note { message += " (\(note))" }
+        if let pending = result.notFrontmost {
+            keyboardHold = KeyboardTarget.Hold(pid: pending.pid, name: pending.name,
+                                               observationStamp: resolver.lastObservation?.timestamp, generation: gen)
+            message += "; keys wait for it and are refused if another app stays in front"
+        } else {
+            keyboardHold = nil
+        }
+        addFeedback(message)
     }
 
     /// Types `text` in parts that end after a run of Tabs or Returns, because those keys can move

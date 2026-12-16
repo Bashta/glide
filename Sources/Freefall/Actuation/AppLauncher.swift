@@ -81,6 +81,22 @@ final class AppLauncher {
         let key: String
     }
 
+    /// What `open` did.
+    struct OpenResult {
+        /// Short feedback such as "opened Safari".
+        var message: String
+        /// The app that should be in front now but wasn't yet when `open` stopped waiting (a
+        /// slow cold launch); nil when it is in front. Keys sent now would go to another app.
+        var notFrontmost: (pid: pid_t, name: String)?
+    }
+
+    /// The frontmost browser, when it has a window a web page can load in.
+    struct FrontBrowser {
+        var name: String
+        var pid: pid_t
+        var bundleURL: URL?
+    }
+
     private enum LaunchTarget {
         case running(NSRunningApplication, name: String)
         case installed(URL, name: String)
@@ -99,10 +115,10 @@ final class AppLauncher {
     }
 
     /// Opens `target` (URL, path, app name or bundle id). Returns a short result such as
-    /// "opened Safari". Before opening a file or URL that needs approval (see the type comment),
+    /// "opened Safari", and the app when it didn't come to the front in time. Before opening a file or URL that needs approval (see the type comment),
     /// awaits `approve` with a question naming it; `approve` throws to cancel the open.
     /// Throws `AppLauncherError` (with name suggestions), `CancellationError`, or what `approve` throws.
-    func open(_ target: String, approve: (String) async throws -> Void) async throws -> String {
+    func open(_ target: String, approve: (String) async throws -> Void) async throws -> OpenResult {
         let query = target.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`“”‘’")))
         guard !query.isEmpty else { throw AppLauncherError.emptyTarget }
 
@@ -143,7 +159,7 @@ final class AppLauncher {
 
     // MARK: - Launching
 
-    private func launch(_ target: LaunchTarget) async throws -> String {
+    private func launch(_ target: LaunchTarget) async throws -> OpenResult {
         let pid: pid_t
         let name: String
         let wasRunning: Bool
@@ -172,26 +188,45 @@ final class AppLauncher {
         }
         let isFrontmost = try await waitUntilFrontmost(pid: pid)
         let verb = wasRunning ? "switched to" : "opened"
-        return isFrontmost ? "\(verb) \(name)" : "\(verb) \(name) (not frontmost yet)"
+        guard isFrontmost else {
+            return OpenResult(message: "\(verb) \(name), but it is not in front yet", notFrontmost: (pid, name))
+        }
+        return OpenResult(message: "\(verb) \(name)", notFrontmost: nil)
     }
 
-    private func openURL(_ url: URL) async throws -> String {
+    /// Opens a web page in a new tab of `browser` (rather than the default browser), for when the
+    /// current tab's address bar couldn't be used.
+    func openWebPage(_ url: URL, in browser: FrontBrowser) async throws -> OpenResult {
+        try await openURL(url, withApplicationAt: browser.bundleURL)
+    }
+
+    /// Opens `url` with its default app, or with the app at `appURL`.
+    private func openURL(_ url: URL, withApplicationAt appURL: URL? = nil) async throws -> OpenResult {
         let display = url.isFileURL ? url.path : url.absoluteString
         let shortDisplay = display.truncatedForDisplay(80)
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         let pid: pid_t = try await withCheckedThrowingContinuation { continuation in
-            NSWorkspace.shared.open(url, configuration: configuration) { app, error in
+            let completion: @Sendable (NSRunningApplication?, Error?) -> Void = { app, error in
                 if let app {
                     continuation.resume(returning: app.processIdentifier)
                 } else {
                     continuation.resume(throwing: AppLauncherError.openFailed(shortDisplay, reason: error?.localizedDescription))
                 }
             }
+            if let appURL {
+                NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration, completionHandler: completion)
+            } else {
+                NSWorkspace.shared.open(url, configuration: configuration, completionHandler: completion)
+            }
         }
         let appName = NSRunningApplication(processIdentifier: pid)?.localizedName
-        _ = try await waitUntilFrontmost(pid: pid)
-        return "opened \(shortDisplay)" + (appName.map { " in \($0)" } ?? "")
+        let message = "opened \(shortDisplay)" + (appName.map { " in \($0)" } ?? "")
+        guard try await waitUntilFrontmost(pid: pid) else {
+            return OpenResult(message: message + ", but it is not in front yet",
+                              notFrontmost: (pid, appName ?? "the app that opened it"))
+        }
+        return OpenResult(message: message, notFrontmost: nil)
     }
 
     private func openApplication(at url: URL, name: String) async throws -> pid_t {
@@ -406,17 +441,17 @@ final class AppLauncher {
         return bareDomainURL(from: query)
     }
 
-    /// The frontmost app's name when it is a browser with a window open, so a web page can load in
-    /// its current tab (⌘L, address, Return) like a person would, instead of `NSWorkspace.open`
+    /// The frontmost app when it is a browser with a window open, so a web page can load in its
+    /// current tab (⌘L, address, Return) like a person would, instead of `NSWorkspace.open`
     /// adding a new tab, possibly in another browser, for every page.
-    static func frontmostBrowserWithWindow() -> String? {
+    static func frontmostBrowserWithWindow() -> FrontBrowser? {
         guard let app = NSWorkspace.shared.frontmostApplication,
               let bundleID = app.bundleIdentifier, browserBundleIDs.contains(bundleID) else { return nil }
         let element = AXUIElementCreateApplication(app.processIdentifier)
         var window: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &window) == .success,
               window != nil else { return nil }
-        return app.localizedName ?? "browser"
+        return FrontBrowser(name: app.localizedName ?? "browser", pid: app.processIdentifier, bundleURL: app.bundleURL)
     }
 
     // MARK: - Classification
