@@ -46,7 +46,8 @@ public struct AgentSettings: Sendable, Equatable {
     public var customInstructions: String
     /// Path to the `claude` binary; empty = auto-detect.
     public var claudePath: String
-    /// Pause after a batch of UI commands before observing, so the UI can update.
+    /// Pause after a batch of UI commands before the first look, so the UI can update. If that look still
+    /// shows the screen the batch acted on, the loop looks again for a short while (see `SettleTracker`).
     public var settleDelayMs: Int
     /// In `.auto` screenshot mode, attach a screenshot when fewer elements than this were found.
     public var sparseElementThreshold: Int
@@ -101,12 +102,17 @@ public struct TurnMetrics: Sendable, Equatable {
     public var turnMs: Int?
     /// Time spent building the observation that started this turn.
     public var perceptionMs: Int?
+    /// Time spent looking again after the first look, until the screen showed the previous batch's effect
+    /// (or the wait ran out). nil when the first look was used.
+    public var settleMs: Int?
 
-    public init(firstTokenMs: Int? = nil, firstActionMs: Int? = nil, turnMs: Int? = nil, perceptionMs: Int? = nil) {
+    public init(firstTokenMs: Int? = nil, firstActionMs: Int? = nil, turnMs: Int? = nil, perceptionMs: Int? = nil,
+                settleMs: Int? = nil) {
         self.firstTokenMs = firstTokenMs
         self.firstActionMs = firstActionMs
         self.turnMs = turnMs
         self.perceptionMs = perceptionMs
+        self.settleMs = settleMs
     }
 }
 

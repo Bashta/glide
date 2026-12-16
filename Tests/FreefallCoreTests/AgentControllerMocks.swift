@@ -65,6 +65,8 @@ final class MockPerception: Perceiving {
     var screenRecordingAvailable = true
     /// When set, every observation has this window title (so a screen can look unchanged).
     var fixedWindowTitle: String?
+    /// When set, the window title of the nth observation (1-based), e.g. to change the screen on a later look.
+    var windowTitleForCall: ((Int) -> String)?
     /// `includeScreenshot` of every call.
     private(set) var calls: [Bool] = []
     /// When true, the next observe() suspends until `release()`.
@@ -87,7 +89,7 @@ final class MockPerception: Perceiving {
             UIElementInfo(id: $0 + 1, role: "AXButton", label: labels[$0 + 1] ?? "Button \($0 + 1)",
                           frame: CGRect(x: 20, y: 30 * $0, width: 40, height: 20), enabled: !disabled.contains($0 + 1))
         }
-        return ScreenObservation(appName: "TestApp", windowTitle: fixedWindowTitle ?? "Window \(n)", canvas: .unknown,
+        return ScreenObservation(appName: "TestApp", windowTitle: windowTitleForCall?(n) ?? fixedWindowTitle ?? "Window \(n)", canvas: .unknown,
                                  elements: menu + rest,
                                  screenshotJPEG: includeScreenshot && screenRecordingAvailable ? Data([0xFF, 0xD8, 0xFF]) : nil,
                                  accessibilityAvailable: accessibilityAvailable,

@@ -99,9 +99,19 @@ final class PerceptionEngine: Perceiving, ElementResolving {
     // MARK: - Perceiving
 
     func observe(includeScreenshot: Bool) async -> ScreenObservation {
+        await observe(screenshot: includeScreenshot ? .always : .never)
+    }
+
+    /// One pass: the tree is read once and a screenshot is captured only if `needsScreenshot` asks for it,
+    /// for the display and canvas this pass worked out.
+    func observe(screenshotIf needsScreenshot: @escaping @Sendable (ScreenObservation) -> Bool) async -> ScreenObservation {
+        await observe(screenshot: .ifNeeded(needsScreenshot))
+    }
+
+    private func observe(screenshot: ScreenshotDecision) async -> ScreenObservation {
         let cancel = PerceptionCancelFlag()
         return await withTaskCancellationHandler {
-            await buildObservation(includeScreenshot: includeScreenshot, cancel: cancel)
+            await buildObservation(screenshot: screenshot, cancel: cancel)
         } onCancel: {
             cancel.cancel()
         }
@@ -114,7 +124,7 @@ final class PerceptionEngine: Perceiving, ElementResolving {
 
     // MARK: - Observation
 
-    private func buildObservation(includeScreenshot: Bool, cancel: PerceptionCancelFlag) async -> ScreenObservation {
+    private func buildObservation(screenshot decision: ScreenshotDecision, cancel: PerceptionCancelFlag) async -> ScreenObservation {
         let startNanos = DispatchTime.now().uptimeNanoseconds
         issuedObservations += 1
         let sequence = issuedObservations
@@ -136,9 +146,17 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         let display = displayTarget(windowFrame: appState?.windowFrame, cursor: cursor, screens: screens, frames: screenFrames)
         let canvas = Canvas.fitting(display: display.frame, maxWidth: settings.screenshotWidth)
 
-        // The screenshot is captured and encoded while the element tree is walked.
-        async let screenshot = screenshotJPEG(wanted: includeScreenshot && screenRecordingAvailable,
-                                              displayID: display.id, canvas: canvas, notBefore: startNanos)
+        let appName = app.flatMap { $0.localizedName ?? $0.bundleIdentifier } ?? "Unknown"
+        // A screenshot wanted up front is captured and encoded while the element tree is walked. One that
+        // depends on the tree is decided after the walk (below), unless the tree is sure to be empty.
+        let treeWillBeEmpty = appState.map { !$0.responsive } ?? true
+        let captureAlongside = decision.captureAlongsideWalk(
+            treeWillBeEmpty: treeWillBeEmpty, recordingAllowed: screenRecordingAvailable,
+            emptyScreen: ScreenObservation(appName: appName, bundleID: app?.bundleIdentifier, canvas: canvas,
+                                           accessibilityAvailable: accessibilityAvailable,
+                                           screenRecordingAvailable: screenRecordingAvailable))
+        async let screenshot = screenshotJPEG(wanted: captureAlongside, displayID: display.id, canvas: canvas,
+                                              notBefore: startNanos)
         var result = PerceptionAXResult()
         if let appState {
             if appState.responsive {
@@ -150,9 +168,8 @@ final class PerceptionEngine: Perceiving, ElementResolving {
         }
         let jpeg = await screenshot
 
-        let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000)
-        let observation = ScreenObservation(
-            appName: app.flatMap { $0.localizedName ?? $0.bundleIdentifier } ?? "Unknown",
+        var observation = ScreenObservation(
+            appName: appName,
             bundleID: app?.bundleIdentifier,
             pid: app?.processIdentifier ?? 0,
             windowTitle: appState?.windowTitle,
@@ -164,9 +181,16 @@ final class PerceptionEngine: Perceiving, ElementResolving {
             truncated: result.truncated,
             accessibilityAvailable: accessibilityAvailable,
             screenRecordingAvailable: screenRecordingAvailable,
-            captureMilliseconds: elapsedMs,
+            captureMilliseconds: 0,
             timestamp: Date()
         )
+        if !captureAlongside, decision.captureAfterWalk(observation, cancelled: cancel.isCancelled) {
+            // Any frame since this pass started matches the tree; the warm stream usually has one already,
+            // so this costs about one encode.
+            observation.screenshotJPEG = await screenshotJPEG(wanted: true, displayID: display.id, canvas: canvas,
+                                                              notBefore: startNanos)
+        }
+        observation.captureMilliseconds = Int((DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000)
 
         if sequence > publishedObservation {
             publishedObservation = sequence

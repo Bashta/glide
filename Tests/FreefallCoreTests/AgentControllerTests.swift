@@ -22,6 +22,11 @@ final class AgentControllerTests: XCTestCase {
         controller = AgentController(session: session, perception: perception, executor: executor, ui: ui,
                                      settings: { [unowned self] in self.settings })
         controller.onPhaseChange = { [unowned self] in self.phaseChanges.append($0) }
+        // Short looks again, so an unchanged screen doesn't cost the suite a second per step.
+        controller.settleRechecks = [.milliseconds(5), .milliseconds(10)]
+        controller.settleQuiet = .milliseconds(5)
+        controller.settleCap = .milliseconds(40)
+        controller.settleCapAfterOpen = .milliseconds(40)
     }
 
     override func tearDown() async throws {
@@ -265,6 +270,123 @@ final class AgentControllerTests: XCTestCase {
         await settle(40)
         XCTAssertEqual(session.sent.count, 1, "still settling")
         await waitUntil { session.sent.count == 2 }
+    }
+
+    // MARK: Settling after a batch
+
+    func testASlowScreenIsLookedAtAgainInsteadOfCalledUnchanged() async {
+        controller.settleCap = .milliseconds(1000) // The screen changes; room so a slow machine still sees it before the cap.
+        // The first look after the click still shows the old screen; the next one shows the change.
+        perception.windowTitleForCall = { $0 >= 3 ? "Sheet" : "Compose" }
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        XCTAssertFalse(session.sentTexts[1].contains("looks the same"), "the change showed on a later look")
+        XCTAssertTrue(session.sentTexts[1].contains("Sheet"), "the newest screen goes out")
+        XCTAssertEqual(perception.calls.count, 4, "task, first look, the look that saw the change, one quiet look")
+    }
+
+    func testAnUnchangedScreenIsReportedOnlyAfterLookingAgain() async {
+        perception.fixedWindowTitle = "Same"
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].contains("the screen looks the same as before your last commands"))
+        XCTAssertGreaterThanOrEqual(perception.calls.count, 3, "looked again before saying so")
+    }
+
+    func testTheReportedTurnCarriesTheSettleTime() async {
+        controller.settleCap = .milliseconds(1000) // The screen changes; room so a slow machine still sees it before the cap.
+        perception.windowTitleForCall = { $0 >= 3 ? "Sheet" : "Compose" }
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        session.reply("done")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertEqual(ui.metrics.count, 2)
+        XCTAssertNil(ui.metrics[0].settleMs, "the task's first message didn't settle")
+        XCTAssertNotNil(ui.metrics[1].settleMs, "it looked again before the second message")
+    }
+
+    func testAChangedFirstLookIsSentWithoutLookingAgain() async {
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        XCTAssertEqual(perception.calls, [false, false])
+        session.reply("done")
+        await waitUntil { controller.phase == .idle }
+        XCTAssertNil(ui.metrics.last?.settleMs)
+    }
+
+    func testBatchesThatWouldNotShowAreNotLookedAtAgain() async {
+        perception.fixedWindowTitle = "Same"
+        await startTask()
+        session.reply("look\n")
+        await waitUntil("after look") { session.sent.count == 2 }
+        XCTAssertEqual(perception.calls.count, 2, "no commands, nothing to wait for")
+
+        session.reply("hover #3\nkey cmd+c\n")
+        await waitUntil("after hover") { session.sent.count == 3 }
+        XCTAssertEqual(perception.calls.count, 3, "moving the pointer and copying don't show on screen")
+
+        executor.failNext = "#3 is covered"
+        session.reply("click #3\n")
+        await waitUntil("after failure") { session.sent.count == 4 }
+        XCTAssertEqual(perception.calls.count, 4, "a failed command is reported, not waited for")
+    }
+
+    func testLookingAgainKeepsTheScreenshotPolicy() async {
+        controller.settleCap = .milliseconds(1000) // The screen changes; room so a slow machine still sees it before the cap.
+        perception.elementCount = 3 // Sparse: `.auto` attaches a screenshot.
+        perception.windowTitleForCall = { $0 >= 5 ? "Sheet" : "Game" }
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        // Task and first look decide on the screenshot in their pass; the looks again (one change, one quiet)
+        // skip it; the screen that goes out is read once more with one.
+        XCTAssertEqual(perception.calls, [false, true, false, true, false, false, false, true])
+        XCTAssertNotNil(session.sent[1].image)
+        XCTAssertTrue(session.sentTexts[1].contains("Sheet"))
+    }
+
+    func testWithoutScreenRecordingTheSettledScreenIsNotReadAgain() async {
+        settings.screenshotPolicy = .always
+        perception.screenRecordingAvailable = false
+        controller.settleCap = .milliseconds(1000) // The screen changes; room so a slow machine still sees it before the cap.
+        perception.windowTitleForCall = { $0 >= 3 ? "Sheet" : "Compose" }
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("second message") { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].contains("Sheet"))
+        XCTAssertEqual(perception.calls, [true, true, false, false], "no extra pass for a screenshot that can't be taken")
+    }
+
+    func testASteerWhileLookingAgainDropsTheOldContinuation() async {
+        controller.settleRechecks = [.milliseconds(150)]
+        controller.settleCap = .milliseconds(1000)
+        perception.fixedWindowTitle = "Same"
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("first look") { perception.calls.count == 2 }
+        controller.submit("open notes instead", source: .typed)
+        await waitUntil("steer") { session.sent.count == 2 }
+        XCTAssertTrue(session.sentTexts[1].hasSuffix("<user>open notes instead</user>"))
+        await settle(250)
+        XCTAssertEqual(session.sent.count, 2, "no continuation for the abandoned batch")
+        XCTAssertEqual(perception.calls.count, 3, "the old look again never ran")
+    }
+
+    func testAStopWhileLookingAgainSendsNothing() async {
+        controller.settleRechecks = [.milliseconds(100)]
+        controller.settleCap = .milliseconds(1000)
+        perception.fixedWindowTitle = "Same"
+        await startTask()
+        session.reply("click #3\n")
+        await waitUntil("first look") { perception.calls.count == 2 }
+        controller.stop()
+        await settle(200)
+        XCTAssertEqual(session.sent.count, 1)
+        XCTAssertEqual(perception.calls.count, 2)
     }
 
     // MARK: Steering and stopping
@@ -643,6 +765,18 @@ final class AgentControllerTests: XCTestCase {
         perception.fixedWindowTitle = nil // the message went out
         await waitUntil { controller.phase == .idle }
         XCTAssertEqual(session.sent.count, 1)
+    }
+
+    func testTheDoneCheckIsTheSettle() async {
+        // The check's timeout counts from the end of the batch: a first look at or past it is the only look.
+        settings.settleDelayMs = 60
+        controller.doneCheckTimeout = .milliseconds(60)
+        controller.doneCheckInterval = .milliseconds(10)
+        perception.fixedWindowTitle = "Compose"
+        await startTask("send it")
+        session.reply("click #3\ndone")
+        await waitUntil("refusal") { session.sent.count == 2 }
+        XCTAssertEqual(perception.calls, [false, false], "no second wait after the first look")
     }
 
     func testDoneAfterAWorkingClickCostsOneLook() async {
