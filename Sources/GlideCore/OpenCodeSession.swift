@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// The model backend for OpenCode (opencode.ai): runs `opencode serve` in the background
 /// (`OpenCodeServerProcess`) and talks to it over its local HTTP API. A drop-in replacement for

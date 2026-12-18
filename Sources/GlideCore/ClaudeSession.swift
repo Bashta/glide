@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 public enum ClaudeSessionError: Error, LocalizedError, Equatable {
     /// The configuration provider returned nil (the CLI isn't installed or can't be found).

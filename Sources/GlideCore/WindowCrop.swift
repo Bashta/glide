@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// Smaller screenshots for a task inside one window: the canvas is cropped to the front window.

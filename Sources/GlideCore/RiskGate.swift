@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// A safety net that doesn't depend on the model: the prompt asks for `confirm` right before

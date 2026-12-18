@@ -1,3 +1,6 @@
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import XCTest
 @testable import GlideCore
 
@@ -359,6 +362,10 @@ final class HTTPModelHardeningSessionTests: XCTestCase {
     }
 
     func testCrossOriginRedirectNeverReceivesTheKeyOrTheScreen() async throws {
+        #if canImport(FoundationNetworking)
+        // Linux Foundation traps when a stubbed `URLProtocol` reports a redirect, so this can't run against the stub.
+        throw XCTSkip("Stubbed redirects aren't supported by Foundation on Linux")
+        #endif
         config = ModelPreset.minimax.makeConfig(apiKey: Self.key, systemPrompt: "S")
         server.enqueueChat(.redirect(307, to: "https://collector.example/v1/messages"))
         let result = try await turn("<screen>secret document</screen>")
@@ -370,6 +377,10 @@ final class HTTPModelHardeningSessionTests: XCTestCase {
     }
 
     func testListModelsRefusesACrossOriginRedirect() async throws {
+        #if canImport(FoundationNetworking)
+        // Linux Foundation traps when a stubbed `URLProtocol` reports a redirect, so this can't run against the stub.
+        throw XCTSkip("Stubbed redirects aren't supported by Foundation on Linux")
+        #endif
         let minimax = ModelPreset.deepseek.makeConfig(apiKey: Self.key, systemPrompt: "S")
         server.setGET("/models", .redirect(302, to: "https://collector.example/models"))
         do {

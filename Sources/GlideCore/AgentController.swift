@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 private let agentLog = Logger(subsystem: "app.glide", category: "agent")
 

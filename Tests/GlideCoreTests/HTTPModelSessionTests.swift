@@ -1,4 +1,9 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import XCTest
 @testable import GlideCore
 
@@ -131,6 +136,8 @@ final class StubServer: @unchecked Sendable {
     private final class Registry: @unchecked Sendable {
         let lock = NSLock()
         var servers: [String: StubServer] = [:]
+        /// The id registered last (see `server(for:)`).
+        var latest: String?
     }
 
     private static let registry = Registry()
@@ -141,6 +148,7 @@ final class StubServer: @unchecked Sendable {
         configuration.httpAdditionalHeaders = ["X-Stub-Server": id]
         Self.registry.lock.lock()
         Self.registry.servers[id] = self
+        Self.registry.latest = id
         Self.registry.lock.unlock()
         return URLSession(configuration: configuration)
     }
@@ -154,7 +162,15 @@ final class StubServer: @unchecked Sendable {
     static func server(for request: URLRequest) -> StubServer? {
         registry.lock.lock()
         defer { registry.lock.unlock() }
-        guard let id = request.value(forHTTPHeaderField: "X-Stub-Server") else { return nil }
+        guard let id = request.value(forHTTPHeaderField: "X-Stub-Server") else {
+            #if canImport(FoundationNetworking)
+            // Linux Foundation hands a custom `URLProtocol` the request without the configuration's additional
+            // headers. Tests there run one at a time, so the server made last is the one being asked.
+            return registry.latest.flatMap { registry.servers[$0] }
+            #else
+            return nil
+            #endif
+        }
         return registry.servers[id]
     }
 
@@ -927,7 +943,9 @@ final class HTTPModelSessionTests: XCTestCase {
         XCTAssertEqual(request.header("anthropic-version"), "2023-06-01")
         XCTAssertEqual(request.header("content-type"), "application/json")
         XCTAssertNil(request.header("authorization"))
+        #if !canImport(FoundationNetworking)
         XCTAssertEqual(request.header("X-Stub-Server"), server.id, "stub routing is per test")
+        #endif
         let json = request.json
         XCTAssertEqual(json["model"] as? String, "DeepSeek-Flash")
         XCTAssertEqual(json["max_tokens"] as? Int, 1024)

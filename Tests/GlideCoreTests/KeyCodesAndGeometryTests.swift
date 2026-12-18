@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import XCTest
 @testable import GlideCore
 
@@ -35,6 +37,7 @@ final class KeyCodesTests: XCTestCase {
         XCTAssertEqual(KeyCodes.modifier(named: "ctl"), .control)
         XCTAssertEqual(KeyCodes.modifier(named: "fn"), .function)
         XCTAssertNil(KeyCodes.modifier(named: "a"))
+        #if canImport(CoreGraphics)
         let flags = KeyCodes.flags(for: [.command, .shift, .option, .control, .function])
         XCTAssertTrue(flags.contains(.maskCommand))
         XCTAssertTrue(flags.contains(.maskShift))
@@ -42,6 +45,7 @@ final class KeyCodesTests: XCTestCase {
         XCTAssertTrue(flags.contains(.maskControl))
         XCTAssertTrue(flags.contains(.maskSecondaryFn))
         XCTAssertEqual(KeyCodes.flags(for: []), CGEventFlags())
+        #endif
     }
 
     func testParseCombo() {

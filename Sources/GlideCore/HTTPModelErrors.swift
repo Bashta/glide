@@ -347,7 +347,7 @@ enum HTTPModelErrors {
         case .cancelled:
             return "The request to \(provider) was cancelled."
         default:
-            return "Couldn't reach \(provider): \(URLError(code).localizedDescription)"
+            return "Couldn't reach \(provider): \(NSError(domain: NSURLErrorDomain, code: rawCode).localizedDescription)"
         }
     }
 

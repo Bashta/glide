@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// Key names → macOS virtual key codes (ANSI/US layout), and modifier parsing.
@@ -77,6 +79,7 @@ public enum KeyCodes {
 
     public static func keyCode(for canonical: String) -> UInt16? { codes[canonical] }
 
+    #if canImport(CoreGraphics)
     public static func flags(for modifiers: [KeyModifier]) -> CGEventFlags {
         var f = CGEventFlags()
         for m in modifiers {
@@ -90,6 +93,7 @@ public enum KeyCodes {
         }
         return f
     }
+    #endif
 
     /// Parses a single combo token like `cmd+shift+t`, `ctrl+alt+delete`, `tab*3`, `cmd++`, `cmd+?`.
     public static func parseCombo(_ token: String) -> KeyCombo? {

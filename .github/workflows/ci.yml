@@ -42,3 +42,24 @@ jobs:
 
       - name: Test
         run: swift test
+
+  core-linux:
+    name: GlideCore on Linux
+    runs-on: ubuntu-24.04
+    container: swift:6.2
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Python for the test fixtures
+        run: apt-get update && apt-get install -y --no-install-recommends python3
+
+      - name: Show toolchain
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test

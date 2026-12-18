@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 /// Finds the user's Claude Code CLI, reports whether it is installed and signed in, and builds
 /// the launch configuration for the agent's backend process.

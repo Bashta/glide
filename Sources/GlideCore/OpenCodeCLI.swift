@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 let openCodeLog = Logger(subsystem: "app.glide", category: "opencode")
 
@@ -150,10 +152,16 @@ public enum OpenCodeCLI {
     }
 
     static func randomPassword() -> String {
+        #if canImport(Security)
         var bytes = [UInt8](repeating: 0, count: 24)
         if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
             return UUID().uuidString + UUID().uuidString
         }
+        #else
+        // The system generator is cryptographically secure on Linux (getrandom).
+        var generator = SystemRandomNumberGenerator()
+        let bytes = (0..<24).map { _ in UInt8.random(in: .min ... .max, using: &generator) }
+        #endif
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 

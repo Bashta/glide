@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 /// A surface drawn on top of a window: a menu, a popover, a sheet or a dialog. Controls in a layer
