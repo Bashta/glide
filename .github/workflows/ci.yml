@@ -44,7 +44,7 @@ jobs:
         run: swift test
 
   core-linux:
-    name: GlideCore on Linux
+    name: Build and test on Linux
     runs-on: ubuntu-24.04
     container: swift:6.2
     timeout-minutes: 20
@@ -52,8 +52,8 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Install Python for the test fixtures
-        run: apt-get update && apt-get install -y --no-install-recommends python3
+      - name: Install Python (test fixtures) and AT-SPI (the Linux app)
+        run: apt-get update && apt-get install -y --no-install-recommends python3 pkg-config libatspi2.0-dev
 
       - name: Show toolchain
         run: swift --version

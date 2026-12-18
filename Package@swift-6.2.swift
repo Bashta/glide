@@ -63,3 +63,22 @@ package.targets += [
     ),
 ]
 #endif
+
+// The Linux app: perception (AT-SPI + Hyprland + grim) and actuation for wlroots compositors.
+#if os(Linux)
+package.products.append(.executable(name: "glide-linux", targets: ["GlideLinux"]))
+package.targets += [
+    // libatspi, from the system (at-spi2-core). Not a Swift package.
+    .systemLibrary(
+        name: "CAtspi",
+        path: "Sources/CAtspi",
+        pkgConfig: "atspi-2",
+        providers: [.apt(["libatspi2.0-dev"]), .yum(["at-spi2-core-devel"])]
+    ),
+    .executableTarget(
+        name: "GlideLinux",
+        dependencies: ["GlideCore", "CAtspi"],
+        path: "Sources/GlideLinux"
+    ),
+]
+#endif

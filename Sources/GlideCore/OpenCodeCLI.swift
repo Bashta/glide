@@ -38,7 +38,7 @@ public enum OpenCodeCLI {
         if let found = candidatePaths().first(where: ClaudeCLI.isExecutableFile) { return found }
         guard !Thread.isMainThread else { return nil }
         let env = ClaudeLaunchConfig.sanitizedEnvironment(ProcessInfo.processInfo.environment)
-        guard let output = ClaudeProcessRunner.run("/bin/zsh", ["-lc", "command -v opencode"], environment: env, timeout: 3),
+        guard let output = ClaudeProcessRunner.run(ClaudeCLI.loginShell, ["-lc", "command -v opencode"], environment: env, timeout: 3),
               !output.timedOut, output.status == 0 else { return nil }
         return output.stdout.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }

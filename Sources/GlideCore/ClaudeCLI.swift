@@ -99,10 +99,21 @@ public enum ClaudeCLI {
         return trimmed.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
     }
 
-    /// Asks `zsh -l` where `claude` is, for installs that only a login shell's PATH knows about.
+    /// The shell whose login PATH is asked for a CLI: zsh on macOS (its default shell), elsewhere the user's
+    /// own shell, since zsh may not be installed.
+    static var loginShell: String {
+        #if os(macOS)
+        return "/bin/zsh"
+        #else
+        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? ""
+        return FileManager.default.isExecutableFile(atPath: shell) ? shell : "/bin/sh"
+        #endif
+    }
+
+    /// Asks a login shell where `claude` is, for installs that only a login shell's PATH knows about.
     private static func loginShellLookup() -> String? {
         let env = ClaudeLaunchConfig.sanitizedEnvironment(ProcessInfo.processInfo.environment)
-        guard let output = ClaudeProcessRunner.run("/bin/zsh", ["-lc", "command -v claude"],
+        guard let output = ClaudeProcessRunner.run(loginShell, ["-lc", "command -v claude"],
                                                    environment: env, timeout: 3),
               !output.timedOut, output.status == 0
         else { return nil }
