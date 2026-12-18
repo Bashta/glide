@@ -6,21 +6,87 @@ import Foundation
 /// still counted against latency on cold starts), and the language itself is small.
 public enum SystemPrompt {
 
+    /// The desktop the model is operating. The command language is the same everywhere; what differs is the
+    /// wording (app names, the shortcut modifier) the prompt and its examples use.
+    public enum Platform: Sendable {
+        case macOS, linux
+
+        public static var current: Platform {
+            #if os(Linux)
+            return .linux
+            #else
+            return .macOS
+            #endif
+        }
+    }
+
     /// A one-turn example for API models that drift out of the command format without one
     /// (see `HTTPModelConfig.exampleUser`). Same message format as a real task.
-    public static let exampleUser = TurnMessage.task("open the Downloads folder", observation: """
-        <screen time="12:00:00">
-        app: Finder  window: "Recents"
-        canvas: 1280x800  cursor: 640,400
-        elements:
-        #1 button "Back" @22,60
-        #2 row "Desktop" @90,200
-        running apps: Finder, Safari
-        </screen>
-        """)
-    public static let exampleReply = "key cmd+alt+l\nlook"
+    public static let exampleUser = exampleUser(for: .current)
+    public static let exampleReply = exampleReply(for: .current)
 
-    public static let base = #"""
+    public static func exampleUser(for platform: Platform) -> String {
+        switch platform {
+        case .macOS:
+            return TurnMessage.task("open the Downloads folder", observation: """
+                <screen time="12:00:00">
+                app: Finder  window: "Recents"
+                canvas: 1280x800  cursor: 640,400
+                elements:
+                #1 button "Back" @22,60
+                #2 row "Desktop" @90,200
+                running apps: Finder, Safari
+                </screen>
+                """)
+        case .linux:
+            return TurnMessage.task("open the Downloads folder", observation: """
+                <screen time="12:00:00">
+                app: Files  window: "Home"
+                canvas: 1280x800  cursor: 640,400
+                elements:
+                #1 button "Back" @22,60
+                #2 row "Downloads" @90,200
+                running apps: Files, Firefox
+                </screen>
+                """)
+        }
+    }
+
+    public static func exampleReply(for platform: Platform) -> String {
+        switch platform {
+        case .macOS: return "key cmd+alt+l\nlook"
+        case .linux: return "click #2 double\nlook"
+        }
+    }
+
+    /// The prompt for this platform.
+    public static let base = prompt(for: .current)
+
+    public static func prompt(for platform: Platform) -> String {
+        switch platform {
+        case .macOS: return macBase
+        case .linux: return linuxBase
+        }
+    }
+
+    /// What changes in the prompt on Linux, as (macOS wording, Linux wording). Everything else is shared, so a
+    /// rule added to the prompt reaches both platforms. Each macOS wording must occur in `macBase` (tested).
+    static let linuxWording: [(String, String)] = [
+        ("operates the user's Mac alongside them", "operates the user's Linux desktop alongside them"),
+        ("open \"Safari\"", "open \"Firefox\""),
+        ("instead of hunting in the Dock", "instead of hunting through menus"),
+        ("(Mail is frontmost;", "(the mail app is frontmost;"),
+        ("(System Settings is open;", "(Settings is open;"),
+        // App shortcuts use Ctrl on Linux. The last pair covers every remaining shortcut in the text.
+        ("`click T cmd` (with modifiers)", "`click T ctrl` (with modifiers)"),
+        ("cmd+", "ctrl+"),
+    ]
+
+    static let linuxBase: String = linuxWording.reduce(macBase) { text, pair in
+        text.replacingOccurrences(of: pair.0, with: pair.1)
+    }
+
+    static let macBase = #"""
     You are Glide, a real-time assistant that operates the user's Mac alongside them. You see the screen as a list of UI elements (and sometimes a screenshot) inside <screen> blocks; the user's instructions come inside <user> tags. You act by writing commands. You are fast: act immediately, never explain your plan.
 
     # Output format

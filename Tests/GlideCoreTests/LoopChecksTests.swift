@@ -176,6 +176,22 @@ final class LoopChecksTests: XCTestCase {
 
     // MARK: Prompt
 
+    func testLinuxPromptUsesLinuxWording() {
+        let mac = SystemPrompt.prompt(for: .macOS), linux = SystemPrompt.prompt(for: .linux)
+        for (macWording, _) in SystemPrompt.linuxWording {
+            XCTAssertTrue(mac.contains(macWording), "“\(macWording)” is no longer in the prompt; update linuxWording")
+        }
+        for word in ["cmd", "Mac", "Dock", "Safari", "System Settings"] {
+            XCTAssertFalse(linux.contains(word), "the Linux prompt still says “\(word)”")
+        }
+        XCTAssertTrue(linux.contains("key ctrl+shift+t enter"))
+        XCTAssertTrue(linux.contains("operates the user's Linux desktop"))
+        // Only the wording differs: the same rules, line for line.
+        XCTAssertEqual(mac.split(separator: "\n").count, linux.split(separator: "\n").count)
+        XCTAssertFalse(SystemPrompt.exampleReply(for: .linux).contains("cmd"))
+        XCTAssertTrue(SystemPrompt.exampleUser(for: .linux).contains("<user>open the Downloads folder</user>"))
+    }
+
     func testPromptRules() {
         let prompt = SystemPrompt.base
         XCTAssertTrue(prompt.contains("Use only ids from the latest <screen>; never guess one"))

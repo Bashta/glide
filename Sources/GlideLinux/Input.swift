@@ -25,10 +25,12 @@ enum Input {
         return nil
     }
 
-    /// The modifier names `wtype -M` takes. `cmd` is the Super key, which Hyprland uses for its own shortcuts.
+    /// The modifier names `wtype -M` takes. `cmd` means the platform's shortcut key, which is Ctrl here: the
+    /// core's own shortcuts (instant commands such as "new tab") and a model's Mac habits then do the right
+    /// thing. Super is the window manager's key and is not sent.
     static func modifierName(_ modifier: KeyModifier) -> String? {
         switch modifier {
-        case .command: return "logo"
+        case .command: return "ctrl"
         case .shift: return "shift"
         case .option: return "alt"
         case .control: return "ctrl"

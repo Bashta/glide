@@ -70,12 +70,10 @@ if let task = option("--dry-run") {
     exit(await DryRun.run(task: task, settings: settings, perception: perception))
 }
 
-/// What the model must know about this platform until the system prompt has a Linux form.
+/// What the model must know about this backend that the prompt doesn't say.
 let linuxNotes = """
-    This computer runs Linux with the Hyprland window manager, not macOS. Use ctrl where a Mac uses cmd \
-    (ctrl+c, ctrl+v, ctrl+t, ctrl+l, ctrl+s, ctrl+a). `cmd` is the Super key, which belongs to the window manager: \
-    don't use it for app shortcuts. There is no Dock and no global menu bar. The drawing commands \
-    (circle, arrow, box, highlight, note, draw) are not available yet: describe the place with `say` instead.
+    The window manager is Hyprland: there is no Dock and no global menu bar. The drawing commands (circle, arrow, \
+    box, highlight, note, draw) are not available yet: describe the place with `say` instead.
     """
 
 if let task = option("--run-task") {
