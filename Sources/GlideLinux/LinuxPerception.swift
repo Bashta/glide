@@ -19,6 +19,10 @@ final class LinuxPerception: Perceiving {
     private(set) var lastWindow: HyprWindow?
 
     private var numbering = ElementNumbering()
+    /// Keep element ids in a file between runs of the command-line modes (see `ElementNumbering.sharedFile`).
+    var sharesNumbering = false {
+        didSet { if sharesNumbering { numbering = .load(from: ElementNumbering.sharedFile) } }
+    }
     private let queue = DispatchQueue(label: "app.glide.perception")
 
     func observe(includeScreenshot: Bool) async -> ScreenObservation {
@@ -51,6 +55,7 @@ final class LinuxPerception: Perceiving {
             }
         }
         numbering.number(&elements, window: window?.address ?? "")
+        if sharesNumbering { numbering.save(to: ElementNumbering.sharedFile) }
         observation.elements = elements.map(\.info)
         lastCanvas = observation.canvas
         lastWindow = window
@@ -78,7 +83,10 @@ final class LinuxPerception: Perceiving {
         if !wholeDisplay, let window {
             let visible = window.frame.intersection(display)
             if !visible.isNull, visible.width >= 1, visible.height >= 1 {
-                canvas = Canvas.fitting(display: visible, maxLongEdge: maxLongEdge)
+                // A very wide window gets a larger picture, up to the size vision models take without
+                // shrinking it again, so its text stays readable.
+                let longEdge = min(1568, max(maxLongEdge, Int(max(visible.width, visible.height) / 2)))
+                canvas = Canvas.fitting(display: visible, maxLongEdge: longEdge)
                 canvas.region = .frontWindow
             }
         }

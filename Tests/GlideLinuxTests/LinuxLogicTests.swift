@@ -70,6 +70,10 @@ final class LinuxLogicTests: XCTestCase {
         let app = try entry("[Desktop Entry]\nType=Application\nName=Text Editor\nName[de]=Texteditor\nExec=editor --new-window %U\n\n[Desktop Action new]\nName=New\nExec=editor --other\n")
         XCTAssertEqual(app?.name, "Text Editor")
         XCTAssertEqual(app?.command, "editor --new-window", "field codes are dropped; other groups are ignored")
+        XCTAssertEqual(app?.windowClasses.last, "editor", "the program names a window class to look for")
+        let classed = try entry("[Desktop Entry]\nName=Calculator\nExec=/usr/bin/omacalc\nStartupWMClass=org.example.Calc\n")
+        XCTAssertTrue(classed?.windowClasses.contains("org.example.Calc") == true)
+        XCTAssertTrue(classed?.windowClasses.contains("omacalc") == true)
         XCTAssertNil(try entry("[Desktop Entry]\nName=Hidden\nExec=hidden\nNoDisplay=true\n"))
         XCTAssertNil(try entry("[Desktop Entry]\nName=No command\n"))
     }

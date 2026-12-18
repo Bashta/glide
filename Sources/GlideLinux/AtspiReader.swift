@@ -274,10 +274,29 @@ struct AtspiReader {
 
 /// Gives elements their ids. An element keeps its id while it stays on screen in the same window, which the
 /// change lists in `<screen>` blocks rely on; new elements get the next free numbers in reading order.
-struct ElementNumbering {
+struct ElementNumbering: Codable {
     private var window = ""
     private var ids: [String: Int] = [:]
     private var next = 1
+
+    /// Where the command-line modes keep the numbering between runs, so `#12` printed by one `--observe` or
+    /// `--act` is still element 12 for the next. Without it each run would number from 1 in reading order
+    /// and an id from an earlier run could name a different control.
+    static var sharedFile: URL {
+        let directory = ProcessInfo.processInfo.environment["XDG_RUNTIME_DIR"] ?? NSTemporaryDirectory()
+        return URL(fileURLWithPath: directory).appendingPathComponent("glide-linux-ids.json")
+    }
+
+    static func load(from file: URL) -> ElementNumbering {
+        guard let data = try? Data(contentsOf: file),
+              let saved = try? JSONDecoder().decode(ElementNumbering.self, from: data) else { return ElementNumbering() }
+        return saved
+    }
+
+    func save(to file: URL) {
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        try? data.write(to: file, options: .atomic)
+    }
 
     mutating func number(_ elements: inout [PerceivedElement], window address: String) {
         if address != window {

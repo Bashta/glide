@@ -20,11 +20,16 @@ enum AppOpener {
             return Result(pid: window.pid)
         }
         guard let entry = desktopEntry(named: target) else { return Result(error: "no app named “\(target)” is installed") }
+        // The app may be running under a window class unlike its name ("Calculator" is omacalc).
+        if let window = runningWindow(of: entry) {
+            guard Hyprland.focus(window) else { return Result(error: "couldn't switch to \(entry.name)") }
+            return Result(pid: window.pid)
+        }
         guard Hyprland.launch(entry.command) else { return Result(error: "couldn't start \(entry.name)") }
         // Wait for its window, so the keys that follow go to the new app.
         for _ in 0..<40 {
             Thread.sleep(forTimeInterval: 0.1)
-            if let window = runningWindow(named: target) ?? runningWindow(named: entry.name) {
+            if let window = runningWindow(named: target) ?? runningWindow(of: entry) {
                 Hyprland.focus(window)
                 return Result(pid: window.pid)
             }
@@ -48,6 +53,14 @@ enum AppOpener {
     struct Entry {
         var name: String
         var command: String
+        /// What the app's windows may be classed as: the entry's file name, its StartupWMClass and its program.
+        var windowClasses: [String] = []
+    }
+
+    /// A window of the app `entry` describes.
+    private static func runningWindow(of entry: Entry) -> HyprWindow? {
+        let classes = Set(entry.windowClasses.map(normalized).filter { !$0.isEmpty })
+        return Hyprland.windows().first { classes.contains(normalized($0.appClass)) } ?? runningWindow(named: entry.name)
     }
 
     /// The installed app (a `.desktop` entry) called `name`, exactly or else by the start of its name.
@@ -78,6 +91,7 @@ enum AppOpener {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
         var name: String?
         var exec: String?
+        var wmClass: String?
         var inMainGroup = false
         for line in text.split(whereSeparator: \.isNewline) {
             if line.hasPrefix("[") {
@@ -87,11 +101,14 @@ enum AppOpener {
             guard inMainGroup else { continue }
             if line.hasPrefix("Name="), name == nil { name = String(line.dropFirst(5)) }
             if line.hasPrefix("Exec="), exec == nil { exec = String(line.dropFirst(5)) }
+            if line.hasPrefix("StartupWMClass="), wmClass == nil { wmClass = String(line.dropFirst(15)) }
             if line == "NoDisplay=true" || line == "Hidden=true" || line == "Type=Link" { return nil }
         }
         guard let name, let exec else { return nil }
         // Field codes (%U, %f, …) stand for files to open; there are none.
         let command = exec.split(separator: " ").filter { !($0.count == 2 && $0.hasPrefix("%")) }.joined(separator: " ")
-        return Entry(name: name, command: command)
+        let file = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        let program = command.split(separator: " ").first.map { URL(fileURLWithPath: String($0)).lastPathComponent } ?? ""
+        return Entry(name: name, command: command, windowClasses: [file, wmClass ?? "", program])
     }
 }

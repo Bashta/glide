@@ -31,6 +31,7 @@ guard Hyprland.isRunning else {
 
 if flag("--observe") {
     let perception = LinuxPerception()
+    perception.sharesNumbering = true
     perception.windowClassOverride = option("--class")
     let wholeDisplay = flag("--whole-display")
     let screenshotPath = option("--screenshot")
@@ -85,10 +86,32 @@ if let task = option("--run-task") {
     exit(await DryRun.run(task: task, settings: settings, perception: perception, act: true, approves: approves))
 }
 
+/// `--act` takes several commands on one line, separated by semicolons. A semicolon inside quotes is text.
+func splitCommands(_ line: String) -> String {
+    var result = ""
+    var quoted = false
+    var escaped = false
+    for character in line {
+        if escaped {
+            escaped = false
+        } else if character == "\\" {
+            escaped = true
+        } else if character == "\"" {
+            quoted.toggle()
+        } else if character == ";", !quoted {
+            result.append("\n")
+            continue
+        }
+        result.append(character)
+    }
+    return result
+}
+
 if let commands = option("--act") {
     let perception = LinuxPerception()
+    perception.sharesNumbering = true
     perception.windowClassOverride = option("--class")
-    let outcome = await DirectActions(perception: perception).run(commands.replacingOccurrences(of: "\\n", with: "\n").replacingOccurrences(of: ";", with: "\n"),
+    let outcome = await DirectActions(perception: perception).run(splitCommands(commands),
                                                                   approves: flag("--yes"), lookAfter: true, screenshot: false)
     outcome.log.forEach { print($0) }
     if let screen = outcome.screen { print("\n" + ObservationFormatter.format(screen)) }

@@ -15,8 +15,17 @@ enum AskMode {
     /// The pid of a task started by `--ask` that is still running.
     private static func runningTask() -> Int32? {
         guard let text = try? String(contentsOfFile: pidFile, encoding: .utf8),
-              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid != getpid(), kill(pid, 0) == 0
+              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1, pid != getpid(),
+              kill(pid, 0) == 0
         else { return nil }
+        // A task that died without tidying up leaves its pid behind, and the system may have given that number
+        // to another program since: only a process that is this program in ask mode counts.
+        guard let commandLine = try? Data(contentsOf: URL(fileURLWithPath: "/proc/\(pid)/cmdline")) else { return nil }
+        let arguments = commandLine.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        guard arguments.first?.hasSuffix("glide-linux") == true, arguments.contains("--ask") else {
+            try? FileManager.default.removeItem(atPath: pidFile)
+            return nil
+        }
         return pid
     }
 
