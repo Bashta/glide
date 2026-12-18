@@ -75,8 +75,8 @@ final class MCPServer {
         Glide sees and operates this Linux desktop (Hyprland). Call observe to get the front window as a numbered \
         element list, then act with commands that name those numbers, e.g. `click #4`, `set #7 "text"`, \
         `key ctrl+s`, `type "hello\\n"`, `open "Firefox"`. Ids are valid until the next observe or act result. \
-        act returns the screen after the commands. Use ctrl, not cmd, for app shortcuts. scroll and drag are not \
-        available yet. Apps without an element list (terminals, Chrome without accessibility) need \
+        act returns the screen after the commands. Use ctrl, not cmd, for app shortcuts. \
+        Apps without an element list (terminals, Chrome without accessibility) need \
         observe with screenshot and clicks at x,y in the screenshot's pixels.
         """
 
@@ -96,7 +96,7 @@ final class MCPServer {
         ],
         [
             "name": "act",
-            "description": "Run commands on the desktop, one per line, in Glide's action language: `click #12` (also `click #12 double`, `click #12 right`, `click 640,400`), `move T`, `type \"text\"` (\\n is Return), `set #12 \"text\"` (replace a field's contents), `key ctrl+shift+t enter` (repeat with *N), `open \"App or URL\"`, `wait 500`. #ids come from the latest observe or act result. Stops at the first command that fails and returns what ran, what failed, and the screen afterwards. This really clicks and types.",
+            "description": "Run commands on the desktop, one per line, in Glide's action language: `click #12` (also `click #12 double`, `click #12 right`, `click 640,400`), `move T`, `drag T T`, `scroll [T] down 5` (up/down/left/right, in lines), `type \"text\"` (\\n is Return), `set #12 \"text\"` (replace a field's contents), `key ctrl+shift+t enter` (repeat with *N), `open \"App or URL\"`, `wait 500`. #ids come from the latest observe or act result. Stops at the first command that fails and returns what ran, what failed, and the screen afterwards. This really clicks and types.",
             "inputSchema": [
                 "type": "object",
                 "properties": [

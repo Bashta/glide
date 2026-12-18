@@ -52,8 +52,8 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Install Python (test fixtures) and AT-SPI (the Linux app)
-        run: apt-get update && apt-get install -y --no-install-recommends python3 pkg-config libatspi2.0-dev
+      - name: Install Python (test fixtures), AT-SPI and Wayland (the Linux app)
+        run: apt-get update && apt-get install -y --no-install-recommends python3 pkg-config libatspi2.0-dev libwayland-dev
 
       - name: Show toolchain
         run: swift --version

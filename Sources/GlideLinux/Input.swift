@@ -1,3 +1,4 @@
+import CVirtualPointer
 import Foundation
 import GlideCore
 
@@ -85,7 +86,12 @@ enum Input {
         return result.succeeded ? nil : "the keyboard input was refused"
     }
 
-    /// Linux button codes, as Hyprland's `mouse:` keys name them.
+    /// The virtual pointer, opened on first use; nil when the compositor doesn't offer one.
+    private static let pointer: OpaquePointer? = glide_pointer_open()
+
+    static var canScroll: Bool { pointer != nil }
+
+    /// Linux button codes.
     private static func buttonCode(_ button: MouseButton) -> Int {
         switch button {
         case .left: return 272
@@ -94,14 +100,77 @@ enum Input {
         }
     }
 
+    private static func setButton(_ button: MouseButton, pressed: Bool) -> Bool {
+        if let pointer {
+            glide_pointer_button(pointer, UInt32(buttonCode(button)), pressed)
+            return true
+        }
+        return Hyprland.setButton(buttonCode(button), pressed: pressed, modifiers: "")
+    }
+
+    /// Holds modifier keys down around `body` (a ctrl-click, a shift-drag). A virtual keyboard's keys are
+    /// released when its client exits, so one `wtype` stays alive holding them while `body` runs.
+    private static func holding(_ modifiers: [KeyModifier], for duration: TimeInterval, _ body: () -> String?) -> String? {
+        let names = modifiers.compactMap(modifierName)
+        guard !names.isEmpty else { return body() }
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        holder.arguments = ["wtype"] + names.flatMap { ["-M", $0] } + ["-s", String(Int(duration * 1000))]
+            + names.reversed().flatMap { ["-m", $0] }
+        holder.standardOutput = FileHandle.nullDevice
+        holder.standardError = FileHandle.nullDevice
+        do { try holder.run() } catch { return "wtype isn't installed" }
+        Thread.sleep(forTimeInterval: 0.08)
+        let result = body()
+        holder.waitUntilExit()
+        return result
+    }
+
     /// Moves the pointer to `point` (layout coordinates) and clicks there. Returns an error message, or nil.
     static func click(at point: CGPoint, button: MouseButton, count: Int, modifiers: [KeyModifier]) -> String? {
         guard Hyprland.moveCursor(to: point) else { return "the pointer couldn't be moved" }
-        let mods = modifiers.compactMap(modifierName).map { $0 == "logo" ? "SUPER" : $0.uppercased() }.joined(separator: " ")
-        for _ in 0..<max(1, count) {
-            guard Hyprland.pressButton(buttonCode(button), modifiers: mods) else { return "the click was refused" }
-            Thread.sleep(forTimeInterval: 0.04)
+        Thread.sleep(forTimeInterval: 0.03)
+        return holding(modifiers, for: 0.25 + 0.12 * Double(max(1, count))) {
+            for index in 0..<max(1, count) {
+                if index > 0 { Thread.sleep(forTimeInterval: 0.06) }
+                guard setButton(button, pressed: true) else { return "the click was refused" }
+                Thread.sleep(forTimeInterval: 0.03)
+                guard setButton(button, pressed: false) else { return "the click was refused" }
+            }
+            return nil
         }
+    }
+
+    /// Presses the left button at `start`, moves to `end` in steps an app can follow, and releases.
+    static func drag(from start: CGPoint, to end: CGPoint) -> String? {
+        guard Hyprland.moveCursor(to: start) else { return "the pointer couldn't be moved" }
+        Thread.sleep(forTimeInterval: 0.05)
+        guard setButton(.left, pressed: true) else { return "the button press was refused" }
+        Thread.sleep(forTimeInterval: 0.08)
+        let steps = 12
+        for step in 1...steps {
+            let t = CGFloat(step) / CGFloat(steps)
+            Hyprland.moveCursor(to: CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t))
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+        guard setButton(.left, pressed: false) else { return "the button release was refused" }
+        return nil
+    }
+
+    /// Turns the wheel where the pointer is (after moving it to `point`, when given). `dy > 0` scrolls down.
+    /// Lines are turned into wheel notches at three lines a notch, the usual setting.
+    static func scroll(at point: CGPoint?, dx: Int, dy: Int) -> String? {
+        guard let pointer else { return "this compositor has no virtual pointer, so the wheel can't be turned" }
+        if let point {
+            guard Hyprland.moveCursor(to: point) else { return "the pointer couldn't be moved" }
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        func notches(_ lines: Int) -> Int32 {
+            lines == 0 ? 0 : Int32((lines < 0 ? -1 : 1) * max(1, Int((Double(abs(lines)) / 3).rounded())))
+        }
+        glide_pointer_scroll(pointer, false, notches(dy))
+        glide_pointer_scroll(pointer, true, notches(dx))
         return nil
     }
 }

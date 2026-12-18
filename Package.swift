@@ -71,9 +71,15 @@ package.targets += [
         pkgConfig: "atspi-2",
         providers: [.apt(["libatspi2.0-dev"]), .yum(["at-spi2-core-devel"])]
     ),
+    // A virtual pointer (wlr-virtual-pointer protocol) for clicks, wheel steps and drags. Plain C on libwayland.
+    .target(
+        name: "CVirtualPointer",
+        path: "Sources/CVirtualPointer",
+        linkerSettings: [.linkedLibrary("wayland-client")]
+    ),
     .executableTarget(
         name: "GlideLinux",
-        dependencies: ["GlideCore", "CAtspi"],
+        dependencies: ["GlideCore", "CAtspi", "CVirtualPointer"],
         path: "Sources/GlideLinux"
     ),
 ]

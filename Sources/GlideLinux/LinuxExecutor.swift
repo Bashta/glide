@@ -152,10 +152,16 @@ final class LinuxExecutor: ActionExecuting {
         case let .move(target):
             let point = try resolve(target).point
             guard await offMain({ Hyprland.moveCursor(to: point) }) else { throw ExecutorError.failed("the pointer couldn't be moved") }
-        case .drag:
-            throw ExecutorError.failed("drag isn't available on Linux yet; use the keyboard or another route")
-        case .scroll:
-            throw ExecutorError.failed("scroll isn't available on Linux yet; use `key pagedown`, `key pageup` or arrow keys")
+        case let .drag(from, to):
+            let start = try resolve(from).point, end = try resolve(to).point
+            try await focusObservedWindow()
+            if let error = await offMain({ Input.drag(from: start, to: end) }) { throw ExecutorError.failed("couldn't drag: \(error)") }
+        case let .scroll(target, dx, dy):
+            let point = try target.map { try resolve($0).point }
+            try await focusObservedWindow()
+            if let error = await offMain({ Input.scroll(at: point, dx: dx, dy: dy) }) {
+                throw ExecutorError.failed("couldn't scroll: \(error); use `key pagedown` or `key pageup` instead")
+            }
         case let .type(text):
             try await focusObservedWindow()
             if let error = await offMain({ Input.type(text) }) { throw ExecutorError.failed("couldn't type: \(error)") }

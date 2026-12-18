@@ -122,13 +122,12 @@ enum Hyprland {
         dispatch(lua: "hl.dsp.exec_cmd(\(quoted(command)))", classic: ["exec", command])
     }
 
-    /// Presses and releases a pointer button (a Linux button code) where the pointer is.
+    /// Presses or releases a pointer button (a Linux button code) where the pointer is. The fallback for a
+    /// compositor session without the virtual-pointer protocol.
     @discardableResult
-    static func pressButton(_ code: Int, modifiers: String) -> Bool {
-        let down = dispatch(lua: "hl.dsp.send_key_state({ mods = \(quoted(modifiers)), key = \"mouse:\(code)\", state = \"down\" })",
-                            classic: ["sendkeystate", "\(modifiers),mouse:\(code),down,activewindow"])
-        let up = dispatch(lua: "hl.dsp.send_key_state({ mods = \(quoted(modifiers)), key = \"mouse:\(code)\", state = \"up\" })",
-                          classic: ["sendkeystate", "\(modifiers),mouse:\(code),up,activewindow"])
-        return down && up
+    static func setButton(_ code: Int, pressed: Bool, modifiers: String) -> Bool {
+        let state = pressed ? "down" : "up"
+        return dispatch(lua: "hl.dsp.send_key_state({ mods = \(quoted(modifiers)), key = \"mouse:\(code)\", state = \"\(state)\" })",
+                        classic: ["sendkeystate", "\(modifiers),mouse:\(code),\(state),activewindow"])
     }
 }
