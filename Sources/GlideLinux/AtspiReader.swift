@@ -101,7 +101,8 @@ struct AtspiReader {
 
     // MARK: Walking
 
-    private mutating func visit(_ node: Accessible, depth: Int, layer: ElementLayer?, parent: String) {
+    /// - Parameter insideRow: A listed row is above this node, so its text is already the row's label.
+    private mutating func visit(_ node: Accessible, depth: Int, layer: ElementLayer?, parent: String, insideRow: Bool = false) {
         guard !exhausted else {
             reading.truncated = true
             return
@@ -111,34 +112,50 @@ struct AtspiReader {
         // Anything not showing hides its whole subtree (a collapsed panel, another tab's page).
         guard depth == 0 || states.showing else { return }
         let roleName = node.roleName
-        let mapped = AtspiRoles.map(roleName, states: states, parent: parent)
-        let layer = ElementLayers.layer(role: mapped.role, subrole: mapped.subrole, isFocusedWindow: true) ?? layer
+        var mapped = AtspiRoles.map(roleName, states: states, parent: parent)
+        var layer = ElementLayers.layer(role: mapped.role, subrole: mapped.subrole, isFocusedWindow: true) ?? layer
+        // A dropdown is a box around its button and, while open, its list: the button is the box itself (one
+        // element), and the list's rows are the menu.
+        if parent == "combo box" {
+            if AtspiRoles.map(roleName, states: states, parent: parent).role == "AXButton" { return }
+            layer = .menu
+        }
 
-        if depth > 0 {
-            collect(node, mapped: mapped, states: states, layer: layer, isMenuBarItem: parent == "menu bar")
+        var insideRow = insideRow
+        // Web text that holds controls (a paragraph or label around a field) marks each with an object
+        // character. Such a node is a container: its controls are listed, not its text.
+        if AtspiRoles.text.contains(mapped.role), node.childCount > 0,
+           node.text(limit: Self.valueLimit)?.text.contains("\u{FFFC}") == true {
+            mapped = AtspiRoles.Mapped(role: "AXGroup")
+        }
+        if depth > 0, !(insideRow && AtspiRoles.text.contains(mapped.role)) {
+            let listed = collect(node, mapped: mapped, states: states, layer: layer, isMenuBarItem: parent == "menu bar")
+            if listed, AtspiRoles.structure.contains(mapped.role) { insideRow = true }
         }
         guard depth < Self.maxDepth, !AtspiRoles.leaf.contains(mapped.role) else { return }
         for index in 0..<node.childCount {
             guard let child = node.child(at: index) else { continue }
-            visit(child, depth: depth + 1, layer: layer, parent: roleName)
+            visit(child, depth: depth + 1, layer: layer, parent: roleName, insideRow: insideRow)
             if exhausted { break }
         }
     }
 
+    /// Lists `node` when it is a control, a row or text that is on screen. Returns whether it was listed.
+    @discardableResult
     private mutating func collect(_ node: Accessible, mapped: AtspiRoles.Mapped, states: Accessible.States,
-                                  layer: ElementLayer?, isMenuBarItem: Bool) {
+                                  layer: ElementLayer?, isMenuBarItem: Bool) -> Bool {
         var role = mapped.role
         let isInteractive = AtspiRoles.interactive.contains(role)
         let isStructure = AtspiRoles.structure.contains(role)
         let isText = AtspiRoles.text.contains(role)
-        guard isInteractive || isStructure || isText else { return }
-        if isText, staticTexts >= Self.maxStaticTexts { return }
-        guard let local = node.frameInWindow else { return }
+        guard isInteractive || isStructure || isText else { return false }
+        if isText, staticTexts >= Self.maxStaticTexts { return false }
+        guard let local = node.frameInWindow else { return false }
         let inWindow = CGRect(x: local.minX - windowOrigin.x, y: local.minY - windowOrigin.y,
                               width: local.width, height: local.height)
         // Scrolled out of view, or in a part of the tree that isn't drawn.
         let bounds = CGRect(origin: .zero, size: windowSize).insetBy(dx: -1, dy: -1)
-        guard bounds.contains(CGPoint(x: inWindow.midX, y: inWindow.midY)) else { return }
+        guard bounds.contains(CGPoint(x: inWindow.midX, y: inWindow.midY)) else { return false }
 
         var label = node.name
         var value: String?
@@ -147,7 +164,7 @@ struct AtspiReader {
             // A password field's contents are never read.
         } else if UIElementInfo.textInputRoles.contains(role) {
             if let text = node.text(limit: Self.valueLimit) {
-                if Self.isMasked(text.text) {
+                if Self.isMasked(text.text) || (text.length == 0 && Self.namesASecret(label)) {
                     // GTK 4 gives a password entry the plain text role and masks what it holds.
                     role = "AXSecureTextField"
                 } else {
@@ -155,6 +172,10 @@ struct AtspiReader {
                     valueLength = text.length
                 }
             }
+        } else if role == "AXPopUpButton" {
+            // What is chosen: the text on the dropdown's button.
+            let chosen = Self.firstText(under: node, depth: 0)
+            if !chosen.isEmpty { value = chosen }
         } else if AtspiRoles.toggles.contains(role) {
             value = states.checked ? "1" : "0"
         } else if role == "AXSlider", let number = node.numericValue {
@@ -165,7 +186,7 @@ struct AtspiReader {
         if label.isEmpty { label = node.summary }
         if label.isEmpty, AtspiRoles.childLabel.contains(role) { label = Self.descendantLabel(of: node, depth: 0) }
         // Text and rows say nothing without words; an unnamed control can still be clicked.
-        if label.isEmpty, !isInteractive { return }
+        if label.isEmpty, !isInteractive { return false }
         if isText { staticTexts += 1 }
 
         let frame = inWindow.offsetBy(dx: window.frame.minX, dy: window.frame.minY)
@@ -174,6 +195,16 @@ struct AtspiReader {
                                  selected: states.selected || (role == "AXButton" && (states.pressed || states.checked)),
                                  isMenuBarItem: isMenuBarItem, layer: layer, valueLength: valueLength)
         reading.elements.append(PerceivedElement(info: info, node: node))
+        return true
+    }
+
+    /// True for an empty field whose name says it holds a secret. GTK 4 doesn't mark password entries, and an
+    /// empty one has no masked text to go by.
+    private static func namesASecret(_ label: String) -> Bool {
+        let name = label.lowercased()
+        return ["password", "passwd", "passphrase", "passcode", "secret", "pin"].contains { word in
+            name.split(whereSeparator: { !$0.isLetter }).contains { $0 == word }
+        }
     }
 
     /// True for the bullets a toolkit shows in place of a password.
@@ -181,15 +212,30 @@ struct AtspiReader {
         !text.isEmpty && text.allSatisfy { "●•*∙⬤".contains($0) }
     }
 
+    /// The first label under `node`, however deep its toolkit nests it (a dropdown's chosen item).
+    private static func firstText(under node: Accessible, depth: Int) -> String {
+        guard depth < 8 else { return "" }
+        for index in 0..<min(node.childCount, 4) {
+            guard let child = node.child(at: index) else { continue }
+            if ["label", "static", "text"].contains(child.roleName) {
+                let name = child.name
+                if !name.isEmpty { return name }
+            }
+            let deeper = firstText(under: child, depth: depth + 1)
+            if !deeper.isEmpty { return deeper }
+        }
+        return ""
+    }
+
     /// The first name or text under an unlabeled control (a button holding a label, a row holding cells).
-    private static func descendantLabel(of node: Accessible, depth: Int) -> String {
-        guard depth < 3 else { return "" }
+    private static func descendantLabel(of node: Accessible, depth: Int, maxDepth: Int = 3) -> String {
+        guard depth < maxDepth else { return "" }
         for index in 0..<min(node.childCount, 8) {
             guard let child = node.child(at: index) else { continue }
             let name = child.name
             if !name.isEmpty { return name }
             if let text = child.text(limit: valueLimit)?.text, !text.isEmpty { return text }
-            let deeper = descendantLabel(of: child, depth: depth + 1)
+            let deeper = descendantLabel(of: child, depth: depth + 1, maxDepth: maxDepth)
             if !deeper.isEmpty { return deeper }
         }
         return ""

@@ -111,12 +111,64 @@ final class Accessible: @unchecked Sendable {
         return atspi_value_get_current_value(value, nil)
     }
 
-    /// Presses the object the way its app defines (its first action). False when it has none or it failed.
-    func activate() -> Bool {
+    var parent: Accessible? {
+        atspi_accessible_get_parent(raw, nil).map(Accessible.init(owning:))
+    }
+
+    /// The names of the object's actions, lowercased, in order.
+    private func actionNames(_ action: UnsafeMutablePointer<AtspiAction>) -> [String] {
+        (0..<max(0, atspi_action_get_n_actions(action, nil))).map {
+            Self.take(atspi_action_get_action_name(action, $0, nil)).lowercased()
+        }
+    }
+
+    /// Action names that mean "what a click does", across GTK, Qt and Chromium.
+    private static let pressNames = ["click", "press", "dodefault", "activate", "toggle", "jump", "open", "select",
+                                     "check", "uncheck", "expand or contract"]
+
+    /// Runs the first action with one of `names`. False when the object has none of them or it failed.
+    func perform(anyOf names: [String]) -> Bool {
         guard let action = atspi_accessible_get_action_iface(raw) else { return false }
         defer { g_object_unref(action) }
-        guard atspi_action_get_n_actions(action, nil) > 0 else { return false }
-        return atspi_action_do_action(action, 0, nil) != 0
+        guard let index = actionNames(action).firstIndex(where: names.contains) else { return false }
+        return atspi_action_do_action(action, gint(index), nil) != 0
+    }
+
+    /// Presses the object the way a click would, through its own action. False when it has no such action
+    /// (a list row's only action may be "scroll to", which is not a click).
+    func press() -> Bool {
+        perform(anyOf: Self.pressNames)
+    }
+
+    /// Presses the object, or else the first thing inside it that can be pressed (a dropdown is a box around
+    /// its button).
+    func pressSelfOrDescendant(depth: Int = 0) -> Bool {
+        if press() { return true }
+        guard depth < 3 else { return false }
+        for index in 0..<min(childCount, 6) {
+            if let child = child(at: index), child.pressSelfOrDescendant(depth: depth + 1) { return true }
+        }
+        return false
+    }
+
+    /// Selects the object in its container (a row in a list), through the container's selection.
+    func selectInParent() -> Bool {
+        guard let parent, let selection = atspi_accessible_get_selection_iface(parent.raw) else { return false }
+        defer { g_object_unref(selection) }
+        let index = atspi_accessible_get_index_in_parent(raw, nil)
+        return index >= 0 && atspi_selection_select_child(selection, index, nil) != 0
+    }
+
+    /// Runs the nearest enclosing "default.activate" action: what Return does in a list, which is how a
+    /// dropdown takes the selected row.
+    func activateEnclosingList() -> Bool {
+        var node = parent
+        for _ in 0..<6 {
+            guard let current = node else { return false }
+            if current.perform(anyOf: ["default.activate"]) { return true }
+            node = current.parent
+        }
+        return false
     }
 
     func focus() -> Bool {

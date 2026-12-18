@@ -70,7 +70,7 @@ enum AtspiRoles {
     static let leaf: Set<String> = [
         "AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXTextField", "AXSecureTextField", "AXTextArea",
         "AXSlider", "AXSwitch", "AXTab", "AXStaticText", "AXHeading", "AXImage", "AXScrollBar", "AXSplitter",
-        "AXProgressIndicator", "AXPopUpButton", "AXComboBox",
+        "AXProgressIndicator",
     ]
 
     static let toggles: Set<String> = ["AXCheckBox", "AXRadioButton", "AXSwitch"]

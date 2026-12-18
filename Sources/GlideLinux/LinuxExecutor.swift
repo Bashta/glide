@@ -145,7 +145,7 @@ final class LinuxExecutor: ActionExecuting {
     }
 
     private func execute(_ action: Action) async throws {
-        if action.touchesUI { delegate?.executorWillPerform(action, description: action.shortDescription) }
+        if action.touchesUI { delegate?.executorWillPerform(action, description: describe(action)) }
         switch action {
         case let .click(target, button, count, modifiers):
             try await click(target, button: button, count: count, modifiers: modifiers)
@@ -186,6 +186,14 @@ final class LinuxExecutor: ActionExecuting {
         }
     }
 
+    /// What the user is shown for an action. Text bound for a password field is left out.
+    private func describe(_ action: Action) -> String {
+        if case let .set(.element(id), _) = action, let element = perception.lastElements[id], element.info.isSecure {
+            return "Fill in \(phrase(element))"
+        }
+        return action.shortDescription
+    }
+
     // MARK: Targets
 
     private struct Resolved {
@@ -213,7 +221,10 @@ final class LinuxExecutor: ActionExecuting {
 
     /// Typing and keys go to the window the model was shown, so it is brought to the front first.
     private func focusObservedWindow() async throws {
-        guard let window = perception.lastWindow else { return }
+        guard let window = perception.lastWindow else {
+            if let wanted = perception.windowClassOverride { throw ExecutorError.failed("there is no “\(wanted)” window") }
+            return
+        }
         let focused = await offMain { () -> Bool in
             if Hyprland.activeWindow()?.address == window.address { return true }
             guard Hyprland.focus(window) else { return false }
@@ -228,7 +239,24 @@ final class LinuxExecutor: ActionExecuting {
         if let element = resolved.element {
             guard element.info.enabled else { throw ExecutorError.failed("\(phrase(element)) is disabled") }
             // A plain click is the control's own action; it needs no pointer and no exact position.
-            if button == .left, count == 1, modifiers.isEmpty, await offMain({ element.node.activate() }) { return }
+            if button == .left, count == 1, modifiers.isEmpty {
+                // A text field's action is "activate" (what Return does), not a click: focus it instead.
+                let isField = element.info.isTextInput || element.info.isSecure
+                let inMenu = element.info.layer == .menu
+                let done = await offMain { () -> Bool in
+                    if isField { return element.node.focus() }
+                    if element.node.pressSelfOrDescendant() { return true }
+                    // A row with no click of its own is chosen through its list; in a dropdown the list then
+                    // takes it, as Return would.
+                    guard AtspiRoles.structure.contains(element.info.role), element.node.selectInParent() else { return false }
+                    if inMenu { _ = element.node.activateEnclosingList() }
+                    return true
+                }
+                if done {
+                    if isField { try await focusObservedWindow() }
+                    return
+                }
+            }
         }
         try await focusObservedWindow()
         let point = resolved.point

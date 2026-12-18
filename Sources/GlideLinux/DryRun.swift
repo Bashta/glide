@@ -6,8 +6,10 @@ import GlideCore
 @MainActor
 enum DryRun {
     /// - Parameter act: Run the commands for real (`--run-task`) instead of printing the first reply's.
+    /// - Parameter emit: Receives each line of the transcript (printed by default; the MCP server collects it).
     static func run(task: String, settings: AgentSettings, perception: LinuxPerception, act: Bool = false,
-                    approves: Bool = false) async -> Int32 {
+                    approves: Bool = false, emit: @escaping (String) -> Void = { print($0) }) async -> Int32 {
+        func print(_ line: String) { emit(line) }
         var agentSettings = settings
         if !act { agentSettings.maxStepsPerTask = 0 } // stop after the first reply
         agentSettings.instantCommands = false // these modes test the model
@@ -20,7 +22,9 @@ enum DryRun {
         let session = ClaudeSession(configProvider: { ClaudeCLI.makeLaunchConfig(settings: frozen) }, prewarmStandby: false)
         defer { session.shutdown() }
         let printer = PrintingExecutor()
+        printer.emit = emit
         let ui = PrintingUI()
+        ui.emit = emit
         ui.approves = approves
         let executor: ActionExecuting = act ? LinuxExecutor(perception: perception) : printer
         let agent = AgentController(session: session, perception: perception, executor: executor, ui: ui,
@@ -55,6 +59,8 @@ final class PrintingExecutor: ActionExecuting {
     weak var delegate: ActionExecutorDelegate?
     var isPaused = false
     var start = Date()
+    var emit: (String) -> Void = { Swift.print($0) }
+    private func print(_ line: String) { emit(line) }
 
     func enqueue(_ action: Action) {
         let ms = Int(Date().timeIntervalSince(start) * 1000)
@@ -70,6 +76,8 @@ final class PrintingExecutor: ActionExecuting {
 @MainActor
 final class PrintingUI: AgentUI {
     var approves = false
+    var emit: (String) -> Void = { Swift.print($0) }
+    private func print(_ line: String) { emit(line) }
 
     func agentPhaseChanged(_ phase: AgentPhase) {}
     func agentActivity(_ text: String?) { if let text { print("          \(text)") } }

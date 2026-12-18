@@ -87,10 +87,31 @@ if let task = option("--run-task") {
     exit(await DryRun.run(task: task, settings: settings, perception: perception, act: true, approves: approves))
 }
 
+if let commands = option("--act") {
+    let perception = LinuxPerception()
+    perception.windowClassOverride = option("--class")
+    let outcome = await DirectActions(perception: perception).run(commands.replacingOccurrences(of: "\\n", with: "\n").replacingOccurrences(of: ";", with: "\n"),
+                                                                  approves: flag("--yes"), lookAfter: true, screenshot: false)
+    outcome.log.forEach { print($0) }
+    if let screen = outcome.screen { print("\n" + ObservationFormatter.format(screen)) }
+    exit(outcome.log.contains { $0.hasPrefix("failed:") } ? 1 : 0)
+}
+
+if flag("--mcp") {
+    var settings = debugSettings()
+    settings.customInstructions = linuxNotes
+    await MCPServer(settings: settings).run()
+    exit(0)
+}
+
 print("""
     usage: glide-linux --observe [--class <window class>] [--whole-display] [--screenshot <file.jpg>]
            glide-linux --dry-run "<task>" [--model <id>] [--claude-path <path>] [--class <window class>]
            glide-linux --run-task "<task>" [--yes] [--model <id>] [--claude-path <path>] [--class <window class>]
                --run-task really clicks and types. Confirmations are declined unless --yes is given.
+           glide-linux --act "<command>; <command>" [--yes] [--class <window class>]
+               Runs action-language commands directly (no model) and prints the screen afterwards.
+           glide-linux --mcp
+               Serves the observe, act and run_task tools over the Model Context Protocol (stdio).
     """)
 exit(2)

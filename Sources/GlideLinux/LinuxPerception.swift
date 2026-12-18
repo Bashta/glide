@@ -64,7 +64,9 @@ final class LinuxPerception: Perceiving {
         let started = Date()
         let windows = Hyprland.windows()
         let monitors = Hyprland.monitors()
-        let window = windowClass.flatMap { wanted in windows.first { $0.appClass.caseInsensitiveCompare(wanted) == .orderedSame } }
+        // A window asked for by class is that window or nothing: falling back to the front window would send
+        // the keys that follow to whatever the user is working in.
+        let window = windowClass.map { wanted in windows.first { $0.appClass.caseInsensitiveCompare(wanted) == .orderedSame } }
             ?? Hyprland.activeWindow()
         let monitor = monitors.first { $0.id == window?.monitor } ?? monitors.first { $0.isFocused } ?? monitors.first
         let display = monitor?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
