@@ -82,5 +82,11 @@ package.targets += [
         dependencies: ["GlideCore", "CAtspi", "CVirtualPointer"],
         path: "Sources/GlideLinux"
     ),
+    // The Linux backend's pure logic (key names, role names, .desktop parsing).
+    .testTarget(
+        name: "GlideLinuxTests",
+        dependencies: ["GlideLinux"],
+        path: "Tests/GlideLinuxTests"
+    ),
 ]
 #endif

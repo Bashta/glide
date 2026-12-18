@@ -74,7 +74,7 @@ enum AppOpener {
     }
 
     /// Reads `Name` and `Exec` from the `[Desktop Entry]` group; hidden and non-application entries are skipped.
-    private static func parse(path: String) -> Entry? {
+    static func parse(path: String) -> Entry? {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
         var name: String?
         var exec: String?
