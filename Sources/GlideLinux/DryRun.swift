@@ -8,7 +8,8 @@ enum DryRun {
     /// - Parameter act: Run the commands for real (`--run-task`) instead of printing the first reply's.
     /// - Parameter emit: Receives each line of the transcript (printed by default; the MCP server collects it).
     static func run(task: String, settings: AgentSettings, perception: LinuxPerception, act: Bool = false,
-                    approves: Bool = false, emit: @escaping (String) -> Void = { print($0) }) async -> Int32 {
+                    approves: Bool = false, ui customUI: AgentUI? = nil,
+                    emit: @escaping (String) -> Void = { print($0) }) async -> Int32 {
         func print(_ line: String) { emit(line) }
         var agentSettings = settings
         if !act { agentSettings.maxStepsPerTask = 0 } // stop after the first reply
@@ -27,7 +28,7 @@ enum DryRun {
         ui.emit = emit
         ui.approves = approves
         let executor: ActionExecuting = act ? LinuxExecutor(perception: perception) : printer
-        let agent = AgentController(session: session, perception: perception, executor: executor, ui: ui,
+        let agent = AgentController(session: session, perception: perception, executor: executor, ui: customUI ?? ui,
                                     settings: { frozen })
 
         let observation = await perception.observe(includeScreenshot: false)

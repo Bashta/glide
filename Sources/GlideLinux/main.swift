@@ -97,6 +97,16 @@ if let commands = option("--act") {
     exit(outcome.log.contains { $0.hasPrefix("failed:") } ? 1 : 0)
 }
 
+if flag("--stop") {
+    exit(AskMode.stop() ? 0 : 1)
+}
+
+if flag("--ask") {
+    var settings = debugSettings()
+    settings.customInstructions = linuxNotes
+    exit(await AskMode.run(settings: settings, instruction: arguments.first))
+}
+
 if flag("--mcp") {
     var settings = debugSettings()
     settings.customInstructions = linuxNotes
@@ -111,6 +121,9 @@ print("""
                --run-task really clicks and types. Confirmations are declined unless --yes is given.
            glide-linux --act "<command>; <command>" [--yes] [--class <window class>]
                Runs action-language commands directly (no model) and prints the screen afterwards.
+           glide-linux --ask ["<task>"]      (bind this to a key)
+               Asks for an instruction in a prompt, runs it on the front window and reports with notifications.
+               Run again, or --stop, to stop a running task.
            glide-linux --mcp
                Serves the observe, act and run_task tools over the Model Context Protocol (stdio).
     """)
